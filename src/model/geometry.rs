@@ -236,7 +236,7 @@ fn normalize3(v: [f32; 3]) -> [f32; 3] {
 }
 
 #[inline]
-fn ortho_basis(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+pub(crate) fn ortho_basis(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     let s = if n[2] >= 0.0 { 1.0f32 } else { -1.0f32 };
     let denom = s + n[2];
     let k = if denom.abs() > 1e-12 {

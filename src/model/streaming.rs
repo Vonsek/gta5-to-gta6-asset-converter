@@ -1,4 +1,4 @@
-//! Streaming metadata for a single drawable LOD and model.
+//! Streaming metadata for a drawable's LODs, one model each.
 
 use super::{Aabb, ModelError, drawable::DrawableMeshInput};
 use crate::rsc::{relinker::SegmentBuilder, write_f32, write_u16, write_u32};
@@ -86,18 +86,22 @@ fn array(b: &mut SegmentBuilder, at: usize, count: u16, stride: usize) -> usize 
     start
 }
 
+/// Write the streaming table for `lods`, each one model of meshes with their bounds.
 pub(super) fn write_streaming(
     b: &mut SegmentBuilder,
     drawable: usize,
-    meshes: &[DrawableMeshInput],
-    bounds: &[Aabb],
+    lods: &[(&[DrawableMeshInput], &[Aabb])],
     demand: TextureDemand,
 ) -> Result<(), ModelError> {
+    let meshes: Vec<&DrawableMeshInput> = lods.iter().flat_map(|(m, _)| m.iter()).collect();
+    let bounds: Vec<&Aabb> = lods.iter().flat_map(|(_, b)| b.iter()).collect();
     let count = u16::try_from(meshes.len())
         .ok()
         .and_then(|n| n.checked_mul(4))
         .ok_or_else(|| ModelError::Invalid("too many texture areas".into()))?;
-    if meshes.is_empty() || bounds.len() != meshes.len() {
+    let levels = u16::try_from(lods.len())
+        .map_err(|_| ModelError::Invalid("too many texture LODs".into()))?;
+    if lods.iter().any(|(m, b)| m.is_empty() || b.len() != m.len()) || lods.is_empty() {
         return Err(ModelError::Invalid("missing texture bounds".into()));
     }
     if let TextureDemand::Merged(floors) = &demand
@@ -111,13 +115,22 @@ pub(super) fn write_streaming(
 
     // LOD -> model -> geometry -> oriented boxes. Ranges are half open.
     let areas = array(b, root, count, 4);
-    let lod = array(b, root + 16, 1, 4);
-    let model = array(b, root + 32, 1, 4);
+    let lod = array(b, root + 16, levels, 4);
+    let model = array(b, root + 32, levels, 4);
     let ranges = array(b, root + 48, count / 4, 4);
     let boxes = array(b, root + 64, count / 4, 80);
-    write_u16(&mut b.sys, lod + 2, 1);
-    write_u16(&mut b.sys, model + 2, count / 4);
-    for (index, (mesh, bb)) in (0..count / 4).zip(meshes.iter().zip(bounds)) {
+    let mut first = 0u16;
+    for (level, (lod_meshes, _)) in (0..levels).zip(lods) {
+        // One model per LOD. Counts fit: their sum fits `count`.
+        let last = first + lod_meshes.len() as u16;
+        let at = usize::from(level) * 4;
+        write_u16(&mut b.sys, lod + at, level);
+        write_u16(&mut b.sys, lod + at + 2, level + 1);
+        write_u16(&mut b.sys, model + at, first);
+        write_u16(&mut b.sys, model + at + 2, last);
+        first = last;
+    }
+    for (index, (mesh, bb)) in (0..count / 4).zip(meshes.into_iter().zip(bounds)) {
         let i = usize::from(index);
         let mut ratios = texture_areas(mesh)?;
         if !mesh.vertices.uvs[0].is_empty() {
