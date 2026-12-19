@@ -7,6 +7,7 @@ use crate::model::ModelError;
 use crate::model::drawable::{Drawable, LodRecord};
 use crate::rsc::block_graph::BlockGraph;
 use crate::rsc::header::{ResourceKind, Rsc8Container};
+use crate::rsc::{decode_sys_ptr, read_u64};
 
 /// A parsed template.
 #[derive(Debug, Clone)]
@@ -17,13 +18,18 @@ pub struct Template {
     pub(crate) graph: BlockGraph,
 }
 
-/// System offset of the drawable a template of `kind` holds.
-pub(crate) fn drawable_offset(kind: ResourceKind) -> Result<usize, ModelError> {
+/// Fragment root field pointing to the fragment's drawable.
+const FRAGMENT_DRAWABLE: usize = 0x18;
+
+/// System offset of the drawable a template of `kind` holds in its system segment `sys`: the
+/// root of a drawable, the one a fragment's root points to at +0x18.
+pub(crate) fn drawable_offset(kind: ResourceKind, sys: &[u8]) -> Result<usize, ModelError> {
     match kind {
         ResourceKind::Drawable => Ok(0),
-        ResourceKind::Fragment => Err(ModelError::Invalid(
-            "fragment templates are not supported yet".into(),
-        )),
+        ResourceKind::Fragment => sys
+            .get(FRAGMENT_DRAWABLE..FRAGMENT_DRAWABLE + 8)
+            .and_then(|_| decode_sys_ptr(read_u64(sys, FRAGMENT_DRAWABLE), sys.len()))
+            .ok_or_else(|| ModelError::Invalid("the fragment has no drawable".into())),
         other => Err(ModelError::Invalid(format!(
             "a template is a drawable or a fragment, not a {}",
             other.name()
@@ -47,8 +53,11 @@ impl Template {
     pub fn read(bytes: &[u8], kind: ResourceKind) -> Result<Self, ModelError> {
         let container = Rsc8Container::from_rsc8_bytes(bytes)?;
         container.header.validate_kind(kind)?;
-        let drawable =
-            Drawable::parse(&container.sys, container.gfx.len(), drawable_offset(kind)?)?;
+        let drawable = Drawable::parse(
+            &container.sys,
+            container.gfx.len(),
+            drawable_offset(kind, &container.sys)?,
+        )?;
         let graph = blocks(&container, &drawable)?;
         Ok(Self {
             kind,

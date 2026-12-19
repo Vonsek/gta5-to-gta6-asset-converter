@@ -11,7 +11,7 @@ cargo build --release --locked
 cargo run --release --locked -- building test_prop model.ydr surfaces.ytd ../converted
 ```
 
-For a single streamable prop, use [bundle](#offline-static-prop-resource). For a larger model set, use [pack](#bake-static-scenery-in-tiles). The converter checks generated formats by reading them back. Verify rendering, collision and lighting in your target runtime before distribution. It handles static models and rigid parts at rest. It does not produce working vehicle physics, animation or scripts.
+For a single streamable prop, use [bundle](#offline-static-prop-resource). To restyle a stock asset, use [replace](#replace-stock-assets-from-templates). For a larger model set, use [pack](#bake-static-scenery-in-tiles). The converter checks generated formats by reading them back. Verify rendering, collision and lighting in your target runtime before distribution. It handles static models and rigid parts at rest. It does not produce working vehicle physics, animation or scripts.
 
 The Rust implementation comes from AmericasM. License [AGPL-3.0-or-later](LICENSE).
 
@@ -172,6 +172,44 @@ cargo run --locked --release -p americasm-assetconv -- bundle test_prop INPUT.yd
 ```
 
 Runs the building conversion, then writes a resource folder: `resource.toml` (`api_version = 2`, the `stream` capability and the three files under `[stream].assets`) and `stream/test_prop.{zdr,ztyp,ttpf}`. The name must also be a valid resource name, so Windows device names such as `con` are refused. This command checks collision inputs. Use the separate bounds command to convert supported static collision geometry. A bound embedded in the drawable and an optional `.ybn` must have a known shape type, finite and ordered bounds, and overlap the drawable bounds. After writing, the command reads back the manifest, requires exactly those four entries and verifies the three binaries again. Any failure removes the new folder.
+
+## Replace stock assets from templates
+
+```text
+cargo run --locked --release -p americasm-assetconv -- replace NAME MANIFEST.tsv NEW_RESOURCE_DIRECTORY
+```
+
+Replaces stock GTA 6 assets by rewriting stock **templates**. A template is a stock drawable (`.zdr`) or fragment (`.zft`) in an RSC8 file. Bring your own templates. The converter keeps the template's name, root, skeleton, physics, shaders and everything else except the drawable's geometry. It replaces that geometry with a GTA 5 model.
+
+Each manifest row has four tab-separated columns:
+
+```text
+# template	source YDR	source YTD or -	shader mapping
+prop_am_smartphone_01a.zft	bnana_phone_yellow.ydr	bnana_phone_yellow.ytd	spec=0,emissive=2
+le_screen_b_smartphone_01a.zdr	bnana_glow.ydr	-	emissive=2
+```
+
+Paths are relative to the manifest. Empty lines and lines starting with `#` are ignored. The shader mapping assigns each source shader, by name, to a template shader index.
+
+- **LODs.** The source's high, medium, low and very low LODs fill the template's LOD lists at the same levels. Template LODs that the source does not fill are emptied. The template's LOD switch distances stay.
+- **Geometry.** Vertex positions are copied unchanged. Each new geometry gets the vertex streams of the template geometry on the same shader. The drawable's bounds and texture streaming table are recomputed from the new geometry.
+- **Skinning.** Skinned template geometry, such as that of a stock phone fragment, must follow exactly one bone with full weight. Every new vertex is then bound to that bone. Unskinned template geometry stays unskinned.
+- **Textures.** With a YTD, each mapped template shader samples its source shader's diffuse texture. Its other texture slots get the no-texture key, so GTA 5 specular and normal maps are dropped. All bound textures go into `stream/NAME.ttpf` once. With `-`, the template keeps its own textures.
+
+The output folder is a resource: `resource.toml` (`api_version = 2`, the `stream` capability) lists `stream/<template file name>` for every row, plus `stream/NAME.ttpf` when textures are bound. The report lists the vertex and triangle counts for each LOD, with the source and template bounds side by side.
+
+The command refuses a row before the output folder is created if any of these apply:
+
+- a used source shader without a mapping;
+- a mapping to a source shader that does not exist or that no geometry uses;
+- a mapping to a template shader that does not exist or that no template geometry uses;
+- a source LOD at a level where the template has no model;
+- a template LOD with more than one model;
+- a skinned template whose geometry uses more than one bone, or does not give each vertex one bone with full weight;
+- a missing texture;
+- a duplicate output name.
+
+After writing, the command reads every file back and verifies it again. Any failure removes the folder. Out of scope: multi-bone or nonrigid skinning, fragments written from scratch, GTA 6 material maps made from GTA 5 specular or normal maps, collision (the stock physics stays) and changes to archetypes.
 
 ## Build a batch with shared materials
 

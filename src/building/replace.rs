@@ -2,8 +2,9 @@
 //! `resource.toml`, `stream/<template file name>` per manifest row, and `stream/NAME.ttpf`
 //! holding every bound source texture once.
 //!
-//! Each tab-separated manifest row names a template (`.zdr`), a source YDR, a source YTD (or
-//! `-` to keep the template's textures), and a shader mapping such as `spec=0,emissive=2`.
+//! Each tab-separated manifest row names a template (`.zdr` or `.zft`), a source YDR, a source
+//! YTD (or `-` to keep the template's textures), and a shader mapping such as
+//! `spec=0,emissive=2`.
 //! With a YTD, each mapped template shader's diffuse slot is bound to its source shader's
 //! diffuse texture, keyed from the resource name and the texture name, and its other texture
 //! slots to the no-texture key. Paths resolve relative to the manifest; empty lines and `#`
