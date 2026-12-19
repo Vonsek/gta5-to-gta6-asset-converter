@@ -6,6 +6,17 @@ use americasm_assetconv::model::{
     template::Template,
 };
 use americasm_assetconv::rsc::header::{ResourceKind, Rsc8Container};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// No texture rebinds: the template keeps its textures.
+const KEEP: BTreeMap<u16, u64> = BTreeMap::new();
+/// No texture pool.
+const NO_POOL: BTreeSet<u64> = BTreeSet::new();
+/// The key of a texture slot that samples no texture.
+const NO_TEXTURE: u64 = 0x5D7A_3A87_CC19_967D;
+const DIFFUSE_TEX: u32 = 0xC8E8_C282;
+const BUMP_TEX: u32 = 0x1E77_BF4C;
+const SPECULAR_TEX: u32 = 0xC6F4_6E79;
 
 /// A unit quad at height `z`, two triangles, on `shader`.
 fn quad(z: f32, shader: u16) -> DrawableMeshInput {
@@ -53,7 +64,7 @@ fn template(container: Rsc8Container) -> Template {
 }
 
 fn refusal(template: &Template, lods: &[Vec<DrawableMeshInput>]) -> String {
-    splice(template, lods).unwrap_err().to_string()
+    splice(template, lods, &KEEP).unwrap_err().to_string()
 }
 
 fn texture_keys(container: &Rsc8Container) -> Vec<u64> {
@@ -72,8 +83,8 @@ fn splices_source_geometry_into_a_drawable_template_and_keeps_its_textures() {
     let mut source = quad(0.25, 1);
     source.vertices.positions[2] = [2., 3., 0.25];
     let lods = vec![vec![source]];
-    let output = splice(&template, &lods).unwrap();
-    verify(&template, &output, &lods).unwrap();
+    let output = splice(&template, &lods, &KEEP).unwrap();
+    verify(&template, &output, &lods, &KEEP, &NO_POOL).unwrap();
 
     let dr = Drawable::parse(&output.sys, output.gfx.len(), 0).unwrap();
     assert_eq!(dr.lods.len(), 1);
@@ -111,8 +122,8 @@ fn three_lod_template() -> Rsc8Container {
 fn source_lods_fill_template_lods_at_their_levels_and_the_rest_are_emptied() {
     let template = template(three_lod_template());
     let lods = vec![vec![quad(0., 0), quad(1., 2)], vec![quad(0., 0)]];
-    let output = splice(&template, &lods).unwrap();
-    let check = verify(&template, &output, &lods).unwrap();
+    let output = splice(&template, &lods, &KEEP).unwrap();
+    let check = verify(&template, &output, &lods, &KEEP, &NO_POOL).unwrap();
     assert_eq!(check.lods.len(), 2);
     assert_eq!((check.lods[0].vertices, check.lods[0].triangles), (8, 4));
     assert_eq!((check.lods[1].vertices, check.lods[1].triangles), (4, 2));
@@ -135,8 +146,8 @@ fn source_lods_fill_template_lods_at_their_levels_and_the_rest_are_emptied() {
 fn a_source_without_a_medium_lod_leaves_the_templates_medium_lod_empty() {
     let template = template(three_lod_template());
     let lods = vec![vec![quad(0., 0)], vec![], vec![quad(1., 2)]];
-    let output = splice(&template, &lods).unwrap();
-    let check = verify(&template, &output, &lods).unwrap();
+    let output = splice(&template, &lods, &KEEP).unwrap();
+    let check = verify(&template, &output, &lods, &KEEP, &NO_POOL).unwrap();
     let levels: Vec<_> = check.lods.iter().map(|l| l.level).collect();
     assert_eq!(levels, [0, 2]);
 
@@ -188,8 +199,8 @@ fn rich_stream_template() -> Rsc8Container {
 fn spliced_geometry_carries_the_vertex_streams_of_its_template_shader() {
     let template = template(rich_stream_template());
     let lods = vec![vec![quad(0., 2)]];
-    let output = splice(&template, &lods).unwrap();
-    verify(&template, &output, &lods).unwrap();
+    let output = splice(&template, &lods, &KEEP).unwrap();
+    verify(&template, &output, &lods, &KEEP, &NO_POOL).unwrap();
 
     let dr = Drawable::parse(&output.sys, output.gfx.len(), 0).unwrap();
     let vertices = dr.lods[0].models[0].geometries[0]
@@ -206,11 +217,11 @@ fn spliced_geometry_carries_the_vertex_streams_of_its_template_shader() {
 fn verifier_refuses_a_changed_block_outside_the_geometry() {
     let template = template(drawable_template());
     let lods = vec![vec![quad(0., 1)]];
-    let mut output = splice(&template, &lods).unwrap();
+    let mut output = splice(&template, &lods, &KEEP).unwrap();
     let dr = Drawable::parse(&output.sys, output.gfx.len(), 0).unwrap();
     let shader = dr.shader_group.unwrap().shaders[1].sys_offset;
     output.sys[shader + 0x39] ^= 1;
-    assert!(verify(&template, &output, &lods).is_err());
+    assert!(verify(&template, &output, &lods, &KEEP, &NO_POOL).is_err());
 }
 
 #[test]
@@ -218,13 +229,15 @@ fn verifier_refuses_a_texture_streaming_box_that_does_not_fit_the_new_geometry()
     use americasm_assetconv::rsc::{read_f32, read_u64, write_f32};
     let template = template(drawable_template());
     let lods = vec![vec![quad(0., 1)]];
-    let mut output = splice(&template, &lods).unwrap();
+    let mut output = splice(&template, &lods, &KEEP).unwrap();
     let table = read_u64(&output.sys, 0xb0) as usize - 0x5000_0000;
     let boxes = read_u64(&output.sys, table + 64) as usize - 0x5000_0000;
     // The first box's maximum z: the quad lies at z = 0.
     assert_eq!(read_f32(&output.sys, boxes + 24), 0.);
     write_f32(&mut output.sys, boxes + 24, 5.);
-    let error = verify(&template, &output, &lods).unwrap_err().to_string();
+    let error = verify(&template, &output, &lods, &KEEP, &NO_POOL)
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("texture streaming table"), "{error}");
 }
 
@@ -257,4 +270,181 @@ fn refuses_what_the_template_cannot_hold() {
         Rsc8Container::from_segments(ResourceKind::Drawable.version(), sys, container.gfx).unwrap();
     let two_models = self::template(container);
     assert!(refusal(&two_models, &[vec![quad(0., 0)]]).contains("more than one model"));
+}
+
+fn sys_ptr(offset: usize) -> u64 {
+    0x5000_0000 + offset as u64
+}
+
+fn sys_at(pointer: u64) -> usize {
+    (pointer - 0x5000_0000) as usize
+}
+
+/// `container` with a second texture slot on `shader`: its first slot keeps its texture under
+/// the name BumpTex, and a new slot named `second` holds `key`.
+fn with_second_slot(
+    container: Rsc8Container,
+    shader: usize,
+    second: u32,
+    key: u64,
+) -> Rsc8Container {
+    use americasm_assetconv::rsc::{read_u64, write_u32, write_u64};
+    let mut sys = container.sys;
+    let shaders = sys_at(read_u64(&sys, sys_at(read_u64(&sys, 0x10)) + 0x10));
+    let sh = sys_at(read_u64(&sys, shaders + 8 * shader));
+    let textures = sys_at(read_u64(&sys, sh + 0x10));
+    let first = sys_at(read_u64(&sys, textures));
+    let info = sys.len().next_multiple_of(16);
+    let (object, chain) = (info + 0x20, info + 0x70);
+    sys.resize(chain + 0x20, 0);
+    sys[info + 1] = 2;
+    sys[info + 4] = 2;
+    sys[info + 7] = 8;
+    write_u32(&mut sys, info + 8, BUMP_TEX);
+    write_u32(&mut sys, info + 16, second);
+    write_u32(&mut sys, info + 20, 1 << 2);
+    write_u64(&mut sys, sh + 0x20, sys_ptr(info));
+    // A texture object as the writer makes one: a tagged descriptor after its chain head.
+    sys.copy_within(first..first + 0x50, object);
+    write_u64(&mut sys, chain, 6);
+    write_u32(&mut sys, chain + 8, key as u32);
+    write_u64(&mut sys, chain + 16, sys_ptr(chain) | 5);
+    write_u64(&mut sys, chain + 24, key);
+    write_u64(&mut sys, object + 0x30, sys_ptr(chain + 16));
+    write_u64(&mut sys, textures + 8, sys_ptr(object));
+    Rsc8Container::from_segments(ResourceKind::Drawable.version(), sys, container.gfx).unwrap()
+}
+
+/// Every texture slot's key, per shader.
+fn slot_keys(container: &Rsc8Container) -> Vec<Vec<u64>> {
+    let dr = Drawable::parse(&container.sys, container.gfx.len(), 0).unwrap();
+    dr.shader_group
+        .unwrap()
+        .shaders
+        .iter()
+        .map(|s| {
+            s.textures
+                .iter()
+                .map(|t| t.as_ref().unwrap().asset_key)
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn rebinds_mapped_shaders_diffuse_to_the_source_key_and_other_slots_to_no_texture() {
+    let template = template(with_second_slot(
+        drawable_template(),
+        1,
+        DIFFUSE_TEX,
+        0x2B2B,
+    ));
+    assert_eq!(
+        slot_keys(&template.container),
+        [vec![0x1111], vec![0x2222, 0x2B2B], vec![0x3333]]
+    );
+    let lods = vec![vec![quad(0., 1), quad(1., 2)]];
+    let rebinds = BTreeMap::from([(1, 0xD1FF), (2, 0xE1FF)]);
+    let output = splice(&template, &lods, &rebinds).unwrap();
+    verify(
+        &template,
+        &output,
+        &lods,
+        &rebinds,
+        &BTreeSet::from([0xD1FF, 0xE1FF]),
+    )
+    .unwrap();
+    assert_eq!(
+        slot_keys(&output),
+        [vec![0x1111], vec![NO_TEXTURE, 0xD1FF], vec![0xE1FF]]
+    );
+}
+
+/// The system offset of the descriptor behind `shader`'s texture `slot` in `container`.
+fn descriptor(container: &Rsc8Container, shader: usize, slot: usize) -> usize {
+    let dr = Drawable::parse(&container.sys, container.gfx.len(), 0).unwrap();
+    dr.shader_group.unwrap().shaders[shader].textures[slot]
+        .as_ref()
+        .unwrap()
+        .desc_offset
+}
+
+#[test]
+fn verifier_refuses_rebound_keys_outside_the_pool_and_keys_changed_after_the_rebind() {
+    let template = template(with_second_slot(
+        drawable_template(),
+        1,
+        DIFFUSE_TEX,
+        0x2B2B,
+    ));
+    let lods = vec![vec![quad(0., 1)]];
+    let rebinds = BTreeMap::from([(1, 0xD1FF)]);
+    let output = splice(&template, &lods, &rebinds).unwrap();
+    let error = verify(
+        &template,
+        &output,
+        &lods,
+        &rebinds,
+        &BTreeSet::from([0xE1FF]),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("not in the texture pool"), "{error}");
+
+    let pool = BTreeSet::from([0xD1FF]);
+    for (shader, slot) in [(0, 0), (1, 0), (1, 1)] {
+        let mut changed = output.clone();
+        let at = descriptor(&changed, shader, slot) + 8;
+        changed.sys[at] ^= 1;
+        let error = verify(&template, &changed, &lods, &rebinds, &pool)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("texture keys differ"),
+            "{shader}/{slot}: {error}"
+        );
+    }
+}
+
+#[test]
+fn refuses_rebinds_the_template_shaders_cannot_hold() {
+    let lods = vec![vec![quad(0., 1)]];
+    let refusal = |container: Rsc8Container, rebinds: &BTreeMap<u16, u64>| {
+        splice(&template(container), &lods, rebinds)
+            .unwrap_err()
+            .to_string()
+    };
+    let error = refusal(drawable_template(), &BTreeMap::from([(1, 1), (3, 1)]));
+    assert!(
+        error.contains("template shader 3 does not exist"),
+        "{error}"
+    );
+
+    // A shader whose slots are BumpTex and SpecularTex samples no diffuse texture.
+    let no_diffuse = with_second_slot(drawable_template(), 1, SPECULAR_TEX, 0x2B2B);
+    let error = refusal(no_diffuse, &BTreeMap::from([(1, 1)]));
+    assert!(
+        error.contains("template shader 1 has no DiffuseTex key"),
+        "{error}"
+    );
+
+    // Shader 0's texture object shares shader 1's descriptor; shader 0 keeps its texture.
+    use americasm_assetconv::rsc::{read_u64, write_u64};
+    let shared = drawable_template();
+    let (mut sys, gfx) = (shared.sys.clone(), shared.gfx.clone());
+    let objects: Vec<usize> = [0, 1]
+        .map(|s| descriptor(&shared, s, 0))
+        .iter()
+        .map(|&desc| {
+            (0..sys.len() - 8)
+                .step_by(8)
+                .find(|&o| read_u64(&sys, o) == sys_ptr(desc))
+                .unwrap()
+        })
+        .collect();
+    let target = read_u64(&sys, objects[1]);
+    write_u64(&mut sys, objects[0], target);
+    let shared = Rsc8Container::from_segments(ResourceKind::Drawable.version(), sys, gfx).unwrap();
+    let error = refusal(shared, &BTreeMap::from([(1, 1)]));
+    assert!(error.contains("shares a texture key"), "{error}");
 }
