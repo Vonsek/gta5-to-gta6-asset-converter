@@ -1,0 +1,14 @@
+/target/
+__pycache__/
+*.pyc
+*.ydr
+*.ytd
+*.ydd
+*.ybn
+*.yft
+*.ymap
+*.ytyp
+*.zdr
+*.ztyp
+*.zbn
+*.ttpf
