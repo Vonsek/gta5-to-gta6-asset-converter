@@ -9,7 +9,7 @@ use americasm_assetconv::rsc::header::{ResourceKind, Rsc8Container};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// No texture rebinds: the template keeps its textures.
-const KEEP: BTreeMap<u16, u64> = BTreeMap::new();
+const NO_REBINDS: BTreeMap<u16, u64> = BTreeMap::new();
 /// No texture pool.
 const NO_POOL: BTreeSet<u64> = BTreeSet::new();
 /// The key of a texture slot that samples no texture.
@@ -64,7 +64,7 @@ fn template(container: Rsc8Container) -> Template {
 }
 
 fn refusal(template: &Template, lods: &[Vec<DrawableMeshInput>]) -> String {
-    splice(template, lods, &KEEP).unwrap_err().to_string()
+    splice(template, lods, &NO_REBINDS).unwrap_err().to_string()
 }
 
 fn texture_keys(container: &Rsc8Container) -> Vec<u64> {
@@ -83,8 +83,8 @@ fn splices_source_geometry_into_a_drawable_template_and_keeps_its_textures() {
     let mut source = quad(0.25, 1);
     source.vertices.positions[2] = [2., 3., 0.25];
     let lods = vec![vec![source]];
-    let output = splice(&template, &lods, &KEEP).unwrap();
-    verify(&template, &output, &lods, &KEEP, &NO_POOL).unwrap();
+    let output = splice(&template, &lods, &NO_REBINDS).unwrap();
+    verify(&template, &output, &lods, &NO_REBINDS, &NO_POOL).unwrap();
 
     let dr = Drawable::parse(&output.sys, output.gfx.len(), 0).unwrap();
     assert_eq!(dr.lods.len(), 1);
@@ -122,8 +122,8 @@ fn three_lod_template() -> Rsc8Container {
 fn source_lods_fill_template_lods_at_their_levels_and_the_rest_are_emptied() {
     let template = template(three_lod_template());
     let lods = vec![vec![quad(0., 0), quad(1., 2)], vec![quad(0., 0)]];
-    let output = splice(&template, &lods, &KEEP).unwrap();
-    let check = verify(&template, &output, &lods, &KEEP, &NO_POOL).unwrap();
+    let output = splice(&template, &lods, &NO_REBINDS).unwrap();
+    let check = verify(&template, &output, &lods, &NO_REBINDS, &NO_POOL).unwrap();
     assert_eq!(check.lods.len(), 2);
     assert_eq!((check.lods[0].vertices, check.lods[0].triangles), (8, 4));
     assert_eq!((check.lods[1].vertices, check.lods[1].triangles), (4, 2));
@@ -146,8 +146,8 @@ fn source_lods_fill_template_lods_at_their_levels_and_the_rest_are_emptied() {
 fn a_source_without_a_medium_lod_leaves_the_templates_medium_lod_empty() {
     let template = template(three_lod_template());
     let lods = vec![vec![quad(0., 0)], vec![], vec![quad(1., 2)]];
-    let output = splice(&template, &lods, &KEEP).unwrap();
-    let check = verify(&template, &output, &lods, &KEEP, &NO_POOL).unwrap();
+    let output = splice(&template, &lods, &NO_REBINDS).unwrap();
+    let check = verify(&template, &output, &lods, &NO_REBINDS, &NO_POOL).unwrap();
     let levels: Vec<_> = check.lods.iter().map(|l| l.level).collect();
     assert_eq!(levels, [0, 2]);
 
@@ -199,8 +199,8 @@ fn rich_stream_template() -> Rsc8Container {
 fn spliced_geometry_carries_the_vertex_streams_of_its_template_shader() {
     let template = template(rich_stream_template());
     let lods = vec![vec![quad(0., 2)]];
-    let output = splice(&template, &lods, &KEEP).unwrap();
-    verify(&template, &output, &lods, &KEEP, &NO_POOL).unwrap();
+    let output = splice(&template, &lods, &NO_REBINDS).unwrap();
+    verify(&template, &output, &lods, &NO_REBINDS, &NO_POOL).unwrap();
 
     let dr = Drawable::parse(&output.sys, output.gfx.len(), 0).unwrap();
     let vertices = dr.lods[0].models[0].geometries[0]
@@ -217,11 +217,11 @@ fn spliced_geometry_carries_the_vertex_streams_of_its_template_shader() {
 fn verifier_refuses_a_changed_block_outside_the_geometry() {
     let template = template(drawable_template());
     let lods = vec![vec![quad(0., 1)]];
-    let mut output = splice(&template, &lods, &KEEP).unwrap();
+    let mut output = splice(&template, &lods, &NO_REBINDS).unwrap();
     let dr = Drawable::parse(&output.sys, output.gfx.len(), 0).unwrap();
     let shader = dr.shader_group.unwrap().shaders[1].sys_offset;
     output.sys[shader + 0x39] ^= 1;
-    assert!(verify(&template, &output, &lods, &KEEP, &NO_POOL).is_err());
+    assert!(verify(&template, &output, &lods, &NO_REBINDS, &NO_POOL).is_err());
 }
 
 #[test]
@@ -229,13 +229,13 @@ fn verifier_refuses_a_texture_streaming_box_that_does_not_fit_the_new_geometry()
     use americasm_assetconv::rsc::{read_f32, read_u64, write_f32};
     let template = template(drawable_template());
     let lods = vec![vec![quad(0., 1)]];
-    let mut output = splice(&template, &lods, &KEEP).unwrap();
+    let mut output = splice(&template, &lods, &NO_REBINDS).unwrap();
     let table = read_u64(&output.sys, 0xb0) as usize - 0x5000_0000;
     let boxes = read_u64(&output.sys, table + 64) as usize - 0x5000_0000;
     // The first box's maximum z: the quad lies at z = 0.
     assert_eq!(read_f32(&output.sys, boxes + 24), 0.);
     write_f32(&mut output.sys, boxes + 24, 5.);
-    let error = verify(&template, &output, &lods, &KEEP, &NO_POOL)
+    let error = verify(&template, &output, &lods, &NO_REBINDS, &NO_POOL)
         .unwrap_err()
         .to_string();
     assert!(error.contains("texture streaming table"), "{error}");
