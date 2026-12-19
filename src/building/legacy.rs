@@ -298,7 +298,8 @@ pub(super) fn fragment_with_policy(
     read_primary(drawable, root, Some(&pose), uv_policy)
 }
 
-/// Every LOD list of a standalone YDR, in level order. Empty lists are skipped.
+/// The four LOD lists of a standalone YDR by level, high detail first. A level the source
+/// lacks is an empty list.
 pub struct SourceLods {
     pub materials: Vec<StaticMaterial>,
     pub lods: Vec<Vec<DrawableMeshInput>>,
@@ -309,21 +310,19 @@ pub fn read_lods(drawable: &Resource) -> Result<SourceLods> {
     let (slots, materials) = read_shaders(drawable, root)?;
     let mut lods = Vec::new();
     for field in [80, 88, 96, 104] {
-        if pointer(root, field)? == 0 {
-            continue;
-        }
-        let lod = read_lod(
-            drawable,
-            root,
-            field,
-            &slots,
-            None,
-            UvPolicy::Strict,
-            &mut 0,
-        )?;
-        if !lod.is_empty() {
-            lods.push(lod);
-        }
+        lods.push(if pointer(root, field)? == 0 {
+            Vec::new()
+        } else {
+            read_lod(
+                drawable,
+                root,
+                field,
+                &slots,
+                None,
+                UvPolicy::Strict,
+                &mut 0,
+            )?
+        });
     }
     Ok(SourceLods { materials, lods })
 }

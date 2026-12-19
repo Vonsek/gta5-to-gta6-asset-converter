@@ -39,9 +39,21 @@ fn quad(z: f32, shader: u16) -> DrawableMeshInput {
 
 const KEYS: [u64; 3] = [0x1111, 0x2222, 0x3333];
 
-/// A drawable template written by the existing writer: three shaders, one LOD.
+/// A drawable template written by the existing writer: three shaders, one LOD with a geometry
+/// on each shader.
 fn drawable_template() -> Rsc8Container {
-    write_standalone_drawable("glow_template", &[quad(5., 2)], &KEYS).unwrap()
+    let meshes = [quad(5., 0), quad(5., 1), quad(5., 2)];
+    write_standalone_drawable("glow_template", &meshes, &KEYS).unwrap()
+}
+
+/// `container` read back as a template, as the replace command reads its RSC8 files.
+fn template(container: Rsc8Container) -> Template {
+    let bytes = container.to_rsc8_bytes_uncompressed().unwrap();
+    Template::read(&bytes, ResourceKind::Drawable).unwrap()
+}
+
+fn refusal(template: &Template, lods: &[Vec<DrawableMeshInput>]) -> String {
+    splice(template, lods).unwrap_err().to_string()
 }
 
 fn texture_keys(container: &Rsc8Container) -> Vec<u64> {
@@ -56,7 +68,7 @@ fn texture_keys(container: &Rsc8Container) -> Vec<u64> {
 
 #[test]
 fn splices_source_geometry_into_a_drawable_template_and_keeps_its_textures() {
-    let template = Template::from_container(drawable_template(), ResourceKind::Drawable).unwrap();
+    let template = template(drawable_template());
     let mut source = quad(0.25, 1);
     source.vertices.positions[2] = [2., 3., 0.25];
     let lods = vec![vec![source]];
@@ -96,8 +108,8 @@ fn three_lod_template() -> Rsc8Container {
 }
 
 #[test]
-fn source_lods_fill_template_lods_in_order_and_the_rest_are_emptied() {
-    let template = Template::from_container(three_lod_template(), ResourceKind::Drawable).unwrap();
+fn source_lods_fill_template_lods_at_their_levels_and_the_rest_are_emptied() {
+    let template = template(three_lod_template());
     let lods = vec![vec![quad(0., 0), quad(1., 2)], vec![quad(0., 0)]];
     let output = splice(&template, &lods).unwrap();
     let check = verify(&template, &output, &lods).unwrap();
@@ -119,6 +131,25 @@ fn source_lods_fill_template_lods_in_order_and_the_rest_are_emptied() {
     assert_eq!(texture_keys(&output), KEYS);
 }
 
+#[test]
+fn a_source_without_a_medium_lod_leaves_the_templates_medium_lod_empty() {
+    let template = template(three_lod_template());
+    let lods = vec![vec![quad(0., 0)], vec![], vec![quad(1., 2)]];
+    let output = splice(&template, &lods).unwrap();
+    let check = verify(&template, &output, &lods).unwrap();
+    let levels: Vec<_> = check.lods.iter().map(|l| l.level).collect();
+    assert_eq!(levels, [0, 2]);
+
+    let dr = Drawable::parse(&output.sys, output.gfx.len(), 0).unwrap();
+    let levels: Vec<_> = dr.lods.iter().map(|l| (l.level, l.distance)).collect();
+    assert_eq!(levels, [(0, 4.), (2, 9998.)]);
+    let z = dr.lods[1].models[0].geometries[0]
+        .decode_vertices(&output.gfx)
+        .unwrap()
+        .positions[0][2];
+    assert!((z - 1.).abs() <= 0.001, "{z}");
+}
+
 /// The writer's template with its geometry re-encoded with a tangent, a second UV set and a
 /// second colour set holding `[9, 8, 7, 6]`.
 fn rich_stream_template() -> Rsc8Container {
@@ -126,7 +157,11 @@ fn rich_stream_template() -> Rsc8Container {
     use americasm_assetconv::rsc::{write_u32, write_u64};
     let container = drawable_template();
     let dr = Drawable::parse(&container.sys, container.gfx.len(), 0).unwrap();
-    let geometry = &dr.lods[0].models[0].geometries[0];
+    let geometry = dr.lods[0].models[0]
+        .geometries
+        .iter()
+        .find(|g| g.shader_index == 2)
+        .unwrap();
     let mut mesh = quad(5., 2);
     mesh.vertices.tangents = vec![[1., 0., 0., 1.]; 4];
     mesh.vertices.uvs[1] = mesh.vertices.uvs[0].clone();
@@ -151,8 +186,7 @@ fn rich_stream_template() -> Rsc8Container {
 
 #[test]
 fn spliced_geometry_carries_the_vertex_streams_of_its_template_shader() {
-    let template =
-        Template::from_container(rich_stream_template(), ResourceKind::Drawable).unwrap();
+    let template = template(rich_stream_template());
     let lods = vec![vec![quad(0., 2)]];
     let output = splice(&template, &lods).unwrap();
     verify(&template, &output, &lods).unwrap();
@@ -170,7 +204,7 @@ fn spliced_geometry_carries_the_vertex_streams_of_its_template_shader() {
 
 #[test]
 fn verifier_refuses_a_changed_block_outside_the_geometry() {
-    let template = Template::from_container(drawable_template(), ResourceKind::Drawable).unwrap();
+    let template = template(drawable_template());
     let lods = vec![vec![quad(0., 1)]];
     let mut output = splice(&template, &lods).unwrap();
     let dr = Drawable::parse(&output.sys, output.gfx.len(), 0).unwrap();
@@ -180,12 +214,31 @@ fn verifier_refuses_a_changed_block_outside_the_geometry() {
 }
 
 #[test]
+fn verifier_refuses_a_texture_streaming_box_that_does_not_fit_the_new_geometry() {
+    use americasm_assetconv::rsc::{read_f32, read_u64, write_f32};
+    let template = template(drawable_template());
+    let lods = vec![vec![quad(0., 1)]];
+    let mut output = splice(&template, &lods).unwrap();
+    let table = read_u64(&output.sys, 0xb0) as usize - 0x5000_0000;
+    let boxes = read_u64(&output.sys, table + 64) as usize - 0x5000_0000;
+    // The first box's maximum z: the quad lies at z = 0.
+    assert_eq!(read_f32(&output.sys, boxes + 24), 0.);
+    write_f32(&mut output.sys, boxes + 24, 5.);
+    let error = verify(&template, &output, &lods).unwrap_err().to_string();
+    assert!(error.contains("texture streaming table"), "{error}");
+}
+
+#[test]
 fn refuses_what_the_template_cannot_hold() {
-    let template = Template::from_container(drawable_template(), ResourceKind::Drawable).unwrap();
-    let too_many_lods = vec![vec![quad(0., 0)], vec![quad(0., 0)]];
-    assert!(splice(&template, &too_many_lods).is_err());
-    let missing_shader = vec![vec![quad(0., 3)]];
-    assert!(splice(&template, &missing_shader).is_err());
+    let template = template(drawable_template());
+    let medium = vec![vec![quad(0., 0)], vec![quad(0., 0)]];
+    assert!(refusal(&template, &medium).contains("has a medium detail LOD"));
+    assert!(refusal(&template, &[vec![quad(0., 3)]]).contains("shader 3 does not exist"));
+    assert!(refusal(&template, &[vec![], vec![]]).contains("no geometry"));
+
+    let only_shader_2 = write_standalone_drawable("glow_template", &[quad(5., 2)], &KEYS).unwrap();
+    let only_shader_2 = self::template(only_shader_2);
+    assert!(refusal(&only_shader_2, &[vec![quad(0., 1)]]).contains("used by no template geometry"));
 
     use americasm_assetconv::rsc::{read_u64, write_u16, write_u64};
     let mut container = drawable_template();
@@ -202,6 +255,6 @@ fn refuses_what_the_template_cannot_hold() {
     write_u16(&mut sys, lod + 8, 2);
     container =
         Rsc8Container::from_segments(ResourceKind::Drawable.version(), sys, container.gfx).unwrap();
-    let two_models = Template::from_container(container, ResourceKind::Drawable).unwrap();
-    assert!(splice(&two_models, &[vec![quad(0., 0)]]).is_err());
+    let two_models = self::template(container);
+    assert!(refusal(&two_models, &[vec![quad(0., 0)]]).contains("more than one model"));
 }

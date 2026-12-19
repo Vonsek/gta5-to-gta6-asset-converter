@@ -1712,26 +1712,29 @@ fn bundles_a_stream_resource_and_checks_collision() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-/// The triangle source with shaders named `spec` and `emissive`, and three LODs: high and low
-/// on `emissive`, medium a second model of the same geometry on `spec`.
-fn three_lod_source() -> Vec<u8> {
+/// The triangle source with shaders named `spec` and `emissive`: high and low detail LODs on
+/// `emissive`, and with `medium` a medium LOD, a second model of the same geometry on `spec`.
+fn lod_source(medium: bool) -> Vec<u8> {
     let mut d = triangle();
     set(&mut d, 1024 + 8, joaat_lower("spec"));
     set(&mut d, 1088 + 8, joaat_lower("emissive"));
-    sys(&mut d, 88, 1600);
-    sys(&mut d, 1600, 1616);
-    set(&mut d, 1608, 0x10001);
-    sys(&mut d, 1616, 1632);
-    sys(&mut d, 1632 + 8, 464);
-    set(&mut d, 1632 + 16, 0x10001);
-    sys(&mut d, 1632 + 32, 1680);
+    if medium {
+        sys(&mut d, 88, 1600);
+        sys(&mut d, 1600, 1616);
+        set(&mut d, 1608, 0x10001);
+        sys(&mut d, 1616, 1632);
+        sys(&mut d, 1632 + 8, 464);
+        set(&mut d, 1632 + 16, 0x10001);
+        sys(&mut d, 1632 + 32, 1680);
+    }
     sys(&mut d, 96, 320);
     d
 }
 
-/// An RSC8 drawable template from the existing writer: three shaders with texture keys
-/// 0x11, 0x22 and 0x33, and `lods` levels sharing one LOD list at 4, 8 and 9998 m.
-fn glow_template(lods: usize) -> Vec<u8> {
+/// A drawable template from the existing writer: three shaders with texture keys 0x11, 0x22
+/// and 0x33, one model with a geometry on shaders 0 and 2, its LOD list at `levels`, and LOD
+/// distances 4, 8 and 9998 m.
+fn glow_container(levels: &[usize]) -> americasm_assetconv::rsc::header::Rsc8Container {
     use americasm_assetconv::model::{
         drawable::{DrawableMeshInput, write_standalone_drawable},
         geometry::{DecodedVertices, compute_pos_quantisation},
@@ -1739,9 +1742,9 @@ fn glow_template(lods: usize) -> Vec<u8> {
     use americasm_assetconv::rsc::{read_u64, write_f32, write_u64};
     let positions = vec![[0., 0., 0.], [0.067, 0., 0.], [0., 0., 0.145]];
     let (pos_bias, pos_scale, thin_axis) = compute_pos_quantisation(&positions);
-    let mesh = DrawableMeshInput {
+    let mesh = |shader_index: u16| DrawableMeshInput {
         vertices: DecodedVertices {
-            positions,
+            positions: positions.clone(),
             normals: vec![[0., 1., 0.]; 3],
             tangents: vec![],
             uvs: [vec![[0., 0.], [1., 0.], [0., 1.]], vec![], vec![], vec![]],
@@ -1756,16 +1759,41 @@ fn glow_template(lods: usize) -> Vec<u8> {
             uv_scale: 4.,
         },
         triangles: vec![[0, 1, 2]],
-        shader_index: 2,
+        shader_index,
     };
+    let meshes = [mesh(0), mesh(2)];
     let mut container =
-        write_standalone_drawable("glow_template", &[mesh], &[0x11, 0x22, 0x33]).unwrap();
+        write_standalone_drawable("glow_template", &meshes, &[0x11, 0x22, 0x33]).unwrap();
     let lod = read_u64(&container.sys, 0x50);
-    for (level, distance) in [4., 8., 9998.].into_iter().enumerate().take(lods) {
-        write_u64(&mut container.sys, 0x50 + 8 * level, lod);
+    for (level, distance) in [4., 8., 9998.].into_iter().enumerate() {
+        let pointer = if levels.contains(&level) { lod } else { 0 };
+        write_u64(&mut container.sys, 0x50 + 8 * level, pointer);
         write_f32(&mut container.sys, 0x70 + 4 * level, distance);
     }
-    container.to_rsc8_bytes().unwrap()
+    container
+}
+
+fn glow_template(levels: &[usize]) -> Vec<u8> {
+    glow_container(levels).to_rsc8_bytes().unwrap()
+}
+
+/// The glow template with a second model in its LOD list, the first one again.
+fn two_model_template() -> Vec<u8> {
+    use americasm_assetconv::rsc::{header::Rsc8Container, read_u64, write_u16, write_u64};
+    let container = glow_container(&[0]);
+    let lod = read_u64(&container.sys, 0x50) as usize - 0x5000_0000;
+    let models = read_u64(&container.sys, lod) as usize - 0x5000_0000;
+    let model = read_u64(&container.sys, models);
+    let (mut sys, array) = (container.sys.clone(), container.sys.len());
+    sys.extend([0; 16]);
+    write_u64(&mut sys, array, model);
+    write_u64(&mut sys, array + 8, model);
+    write_u64(&mut sys, lod, 0x5000_0000 + array as u64);
+    write_u16(&mut sys, lod + 8, 2);
+    Rsc8Container::from_segments(container.header.version, sys, container.gfx)
+        .unwrap()
+        .to_rsc8_bytes()
+        .unwrap()
 }
 
 fn replace(dir: &Path, manifest: &str, output: &str) -> std::process::Output {
@@ -1782,8 +1810,8 @@ fn replaces_a_drawable_templates_geometry_and_keeps_its_textures() {
     use americasm_assetconv::{model::drawable::Drawable, rsc::header::Rsc8Container};
     let dir = std::env::temp_dir().join(format!("assetconv-replace-{}", std::process::id()));
     fs::create_dir_all(dir.join("templates")).unwrap();
-    fs::write(dir.join("screen.ydr"), resource(165, three_lod_source())).unwrap();
-    fs::write(dir.join("templates/glow.zdr"), glow_template(3)).unwrap();
+    fs::write(dir.join("screen.ydr"), resource(165, lod_source(true))).unwrap();
+    fs::write(dir.join("templates/glow.zdr"), glow_template(&[0, 1, 2])).unwrap();
     let row = "templates/glow.zdr\tscreen.ydr\t-\tspec=0,emissive=2\n";
     let result = replace(&dir, &format!("# glow\n\n{row}"), "out");
     assert!(
@@ -1820,8 +1848,12 @@ fn replaces_a_drawable_templates_geometry_and_keeps_its_textures() {
     {
         assert!((0..3).all(|k| (got[k] - want[k]).abs() <= 0.001), "{got:?}");
     }
-    for (uv, want) in vertices.uvs[0].iter().zip([-5.25, 0.75]) {
-        assert!((uv[0] - want).abs() <= 0.0001 || (uv[1] - want).abs() <= 0.0001);
+    assert_eq!(vertices.uvs[0].len(), 3);
+    for uv in &vertices.uvs[0] {
+        assert!(
+            (uv[0] + 5.25).abs() <= 0.0001 && (uv[1] - 0.75).abs() <= 0.0001,
+            "{uv:?}"
+        );
     }
     let keys: Vec<u64> = dr
         .shader_group
@@ -1843,23 +1875,54 @@ fn replaces_a_drawable_templates_geometry_and_keeps_its_textures() {
 }
 
 #[test]
+fn replace_fills_template_lods_at_the_source_lods_levels() {
+    let dir = std::env::temp_dir().join(format!("assetconv-levels-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("screen.ydr"), resource(165, lod_source(false))).unwrap();
+    fs::write(dir.join("glow.zdr"), glow_template(&[0, 1, 2])).unwrap();
+    let result = replace(&dir, "glow.zdr\tscreen.ydr\t-\temissive=2\n", "out");
+    let report = String::from_utf8_lossy(&result.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(result.status.success(), "{stderr}");
+    assert!(
+        report.contains("glow.zdr lods=2 lod0_vertices=3 lod0_triangles=1 lod2_vertices=3"),
+        "{report}"
+    );
+}
+
+#[test]
 fn replace_refuses_bad_rows_before_any_output() {
     let dir = std::env::temp_dir().join(format!("assetconv-refuse-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("screen.ydr"), resource(165, three_lod_source())).unwrap();
-    fs::write(dir.join("glow.zdr"), glow_template(3)).unwrap();
-    fs::write(dir.join("short.zdr"), glow_template(1)).unwrap();
+    fs::write(dir.join("screen.ydr"), resource(165, lod_source(true))).unwrap();
+    fs::write(dir.join("two_lods.ydr"), resource(165, lod_source(false))).unwrap();
+    fs::write(dir.join("glow.zdr"), glow_template(&[0, 1, 2])).unwrap();
+    fs::write(dir.join("short.zdr"), glow_template(&[0, 2])).unwrap();
+    fs::write(dir.join("doubled.zdr"), two_model_template()).unwrap();
     let row = |template: &str, mapping: &str| format!("{template}\tscreen.ydr\t-\t{mapping}\n");
     for (manifest, reason) in [
         (row("glow.zdr", "spec=0"), "has no mapping"),
         (row("glow.zdr", "spec=0,emissive=3"), "does not exist"),
         (
+            row("glow.zdr", "spec=1,emissive=2"),
+            "used by no template geometry",
+        ),
+        (
             row("glow.zdr", "spec=0,emissive=2,glass=1"),
-            "used by no geometry",
+            "glass is not a shader of the source",
+        ),
+        (
+            "glow.zdr\ttwo_lods.ydr\t-\tspec=0,emissive=2\n".to_owned(),
+            "spec is used by no geometry",
         ),
         (
             row("short.zdr", "spec=0,emissive=2"),
-            "3 LODs, the template 1",
+            "has a medium detail LOD, but the template has no model at that level",
+        ),
+        (
+            row("doubled.zdr", "spec=0,emissive=2"),
+            "more than one model",
         ),
         (
             row("glow.zdr", "spec=0,emissive=2") + &row("glow.zdr", "spec=0,emissive=2"),

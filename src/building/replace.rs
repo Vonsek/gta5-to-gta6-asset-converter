@@ -5,9 +5,9 @@
 //! template's textures, and a shader mapping such as `spec=0,emissive=2`. Paths resolve
 //! relative to the manifest; empty lines and `#` comments are ignored. Every row is built and
 //! verified before the folder exists, and verified again after reading it back.
-use super::bundle::{entries, read_manifest, reserved, resource_toml};
 use super::legacy::{SourceLods, read_lods};
-use super::{Result, load, read_input, valid_name};
+use super::resource_folder::{entries, read_manifest, reserved, resource_toml};
+use super::{Result, YDR_VERSION, load, read_input, valid_name};
 use crate::codec::joaat::joaat_lower;
 use crate::model::{
     drawable::DrawableMeshInput,
@@ -16,7 +16,7 @@ use crate::model::{
 };
 use crate::rsc::header::{ResourceKind, Rsc8Container};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -30,11 +30,31 @@ struct Row {
     /// The template's file name, which the output keeps.
     output: String,
     source: PathBuf,
-    /// Source shader name to template shader index.
-    mapping: Vec<(String, u16)>,
+    mapping: ShaderMapping,
 }
 
-fn parse_mapping(text: &str) -> Result<Vec<(String, u16)>> {
+/// A row's shader mapping: lowercase source shader names to template shader indices.
+struct ShaderMapping(Vec<(String, u16)>);
+
+impl ShaderMapping {
+    /// The template shader index the source shader named by `hash` maps to.
+    fn index(&self, hash: u32) -> Option<u16> {
+        self.0
+            .iter()
+            .find(|(name, _)| joaat_lower(name) == hash)
+            .map(|&(_, index)| index)
+    }
+
+    /// The first mapped name whose hash is not in `hashes`.
+    fn first_outside(&self, hashes: &BTreeSet<u32>) -> Option<&str> {
+        self.0
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .find(|name| !hashes.contains(&joaat_lower(name)))
+    }
+}
+
+fn parse_mapping(text: &str) -> Result<ShaderMapping> {
     let mut mapping: Vec<(String, u16)> = Vec::new();
     for pair in text.split(',') {
         let (name, index) = pair
@@ -51,7 +71,7 @@ fn parse_mapping(text: &str) -> Result<Vec<(String, u16)>> {
         }
         mapping.push((name, index));
     }
-    Ok(mapping)
+    Ok(ShaderMapping(mapping))
 }
 
 fn parse_row(line: usize, text: &str, base: &Path) -> Result<Row> {
@@ -125,46 +145,40 @@ fn map_shaders(row: &Row, source: SourceLods) -> Result<Vec<Vec<DrawableMeshInpu
         materials,
         mut lods,
     } = source;
-    if lods.is_empty() {
+    if lods.iter().all(Vec::is_empty) {
         return Err("the source has no geometry".into());
     }
-    let targets = materials
+    let shaders: BTreeSet<u32> = materials.iter().map(|m| m.name_hash).collect();
+    if let Some(name) = row.mapping.first_outside(&shaders) {
+        return Err(format!("mapped source shader {name} is not a shader of the source").into());
+    }
+    // Only shaders the source's geometry uses need a mapping.
+    let used: BTreeSet<u16> = lods.iter().flatten().map(|m| m.shader_index).collect();
+    let mut targets = BTreeMap::new();
+    for &i in &used {
+        let hash = materials[usize::from(i)].name_hash;
+        let index = row
+            .mapping
+            .index(hash)
+            .ok_or_else(|| format!("source shader {i} (name hash {hash:#010x}) has no mapping"))?;
+        targets.insert(i, index);
+    }
+    let used: BTreeSet<u32> = used
         .iter()
-        .enumerate()
-        .map(|(i, m)| {
-            row.mapping
-                .iter()
-                .find(|(name, _)| joaat_lower(name) == m.name_hash)
-                .map(|&(_, index)| index)
-                .ok_or_else(|| {
-                    format!(
-                        "source shader {i} (name hash {:#010x}) has no mapping",
-                        m.name_hash
-                    )
-                })
-        })
-        .collect::<std::result::Result<Vec<u16>, _>>()?;
-    let used: BTreeSet<u32> = lods
-        .iter()
-        .flatten()
-        .map(|m| materials[usize::from(m.shader_index)].name_hash)
+        .map(|&i| materials[usize::from(i)].name_hash)
         .collect();
-    if let Some((name, _)) = row
-        .mapping
-        .iter()
-        .find(|(name, _)| !used.contains(&joaat_lower(name)))
-    {
+    if let Some(name) = row.mapping.first_outside(&used) {
         return Err(format!("mapped source shader {name} is used by no geometry").into());
     }
     for mesh in lods.iter_mut().flatten() {
-        mesh.shader_index = targets[usize::from(mesh.shader_index)];
+        mesh.shader_index = targets[&mesh.shader_index];
     }
     Ok(lods)
 }
 
 fn build(row: &Row) -> Result<Replaced> {
     let template = Template::read(&read_input(&row.template)?, row.kind)?;
-    let lods = map_shaders(row, read_lods(&load(&row.source, 165)?)?)?;
+    let lods = map_shaders(row, read_lods(&load(&row.source, YDR_VERSION)?)?)?;
     let output = splice(&template, &lods)?;
     let check = verify(&template, &output, &lods)?;
     Ok(Replaced {
@@ -196,11 +210,12 @@ impl Replaced {
         let lods: Vec<String> = check
             .lods
             .iter()
-            .enumerate()
-            .map(|(i, c)| {
+            .map(|c| {
                 format!(
-                    "lod{i}_vertices={} lod{i}_triangles={}",
-                    c.vertices, c.triangles
+                    "lod{level}_vertices={} lod{level}_triangles={}",
+                    c.vertices,
+                    c.triangles,
+                    level = c.level
                 )
             })
             .collect();

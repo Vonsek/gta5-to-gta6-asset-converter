@@ -23,6 +23,14 @@ pub enum PtrFixup {
     },
 }
 
+impl PtrFixup {
+    /// Offset of the pointer field inside its block.
+    pub fn field_offset(&self) -> usize {
+        let (Self::Sys { field_offset, .. } | Self::Gfx { field_offset, .. }) = *self;
+        field_offset
+    }
+}
+
 /// Semantic tag for blocks discovered during the R1 pointer walk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockKind {
