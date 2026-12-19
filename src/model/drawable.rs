@@ -505,50 +505,95 @@ pub(crate) fn write_static_materials(
         geom_aabbs.push(gaabb);
 
         let (vb_bytes, layout) = encode_diffuse_vertices(&mesh.vertices);
-        let vb_gfx_off = b.push_gfx(&vb_bytes);
-
-        let (ib_struct, ib_bytes) =
-            ClusteredIndexBuffer::build_greedy(&mesh.triangles, &mesh.vertices.positions, false)?;
-        let ib_gfx_off = b.push_gfx(&ib_bytes);
-
-        let g_off = b.alloc_sys(GeometryRecord::SIZE);
-        let vb_off = g_off + 0x50; // embedded 80B VB record
-        b.write_sys_ptr(g_off + 0x08, vb_off);
-        write_u32(&mut b.sys, vb_off + 0x08, (vb_bytes.len() / 4) as u32);
-        write_u16(&mut b.sys, vb_off + 0x0C, 4);
-        write_u16(&mut b.sys, vb_off + 0x0E, 0x0009);
-        write_u64(&mut b.sys, vb_off + 0x10, 0x0000_1601);
-        b.write_gfx_ptr(vb_off + 0x18, vb_gfx_off);
-        // 32-byte sgaBufferResourceView descriptor (required by GPU draw pass `sub_144EE0570` @ +0x28).
-        let vb_srv_off = b.alloc_sys(32);
-        write_u64(&mut b.sys, vb_srv_off + 0x10, 0xFFFF_FFFF_FFFF_0214);
-        b.write_sys_ptr(vb_off + 0x28, vb_srv_off);
-
-        let layout_off = b.push_sys(&layout.to_bytes());
-        b.write_sys_ptr(vb_off + 0x40, layout_off);
-
-        let desc_off = b.alloc_sys(16);
-        let ib_off = b.alloc_sys(64);
-        write_u32(&mut b.sys, ib_off + 0x08, (ib_bytes.len() / 4) as u32);
-        write_u16(&mut b.sys, ib_off + 0x0C, 4);
-        write_u16(&mut b.sys, ib_off + 0x0E, 0x0008);
-        write_u64(&mut b.sys, ib_off + 0x10, 0x0000_1380);
-        b.write_gfx_ptr(ib_off + 0x18, ib_gfx_off);
-        let ib_srv_off = b.alloc_sys(32);
-        write_u64(&mut b.sys, ib_srv_off + 0x10, 0xFFFF_FFFF_FFFF_0214);
-        b.write_sys_ptr(ib_off + 0x28, ib_srv_off);
-
-        b.write_sys_ptr(desc_off, ib_off);
-        write_u16(&mut b.sys, desc_off + 8, ib_struct.clusters.len() as u16);
-        write_u16(&mut b.sys, desc_off + 10, ib_struct.triangles.len() as u16);
-        let bind_flags = 0x80u32 | ((ib_struct.refs.len() as u32) << 8);
-        write_u32(&mut b.sys, desc_off + 12, bind_flags);
-
-        b.write_sys_ptr(g_off + 0x40, desc_off);
-        geom_offs.push(g_off);
+        geom_offs.push(write_geometry(&mut b, &vb_bytes, &layout, mesh)?);
     }
 
     let m_off = b.alloc_sys(ModelRecord::SIZE);
+    write_u16(&mut b.sys, m_off + 0x16, 1);
+    write_u32(&mut b.sys, m_off + 0x30, 0x2400);
+    write_u16(&mut b.sys, m_off + 0x34, 0x02FF);
+    let shaders: Vec<u16> = meshes.iter().map(|m| m.shader_index).collect();
+    link_geometries(&mut b, m_off, &geom_offs, &geom_aabbs, &shaders);
+
+    let lod_off = b.alloc_sys(16);
+    link_model(&mut b, lod_off, m_off);
+    b.write_sys_ptr(dr_off + 0x50, lod_off);
+
+    // Drawable bounds & LOD distances
+    write_drawable_bounds(&mut b.sys, dr_off, total_aabb);
+    write_f32(&mut b.sys, dr_off + 0x70, distance);
+    write_f32(&mut b.sys, dr_off + 0x74, 9998.0);
+    write_f32(&mut b.sys, dr_off + 0x78, 9998.0);
+    write_f32(&mut b.sys, dr_off + 0x7C, 9998.0);
+    write_u32(&mut b.sys, dr_off + 0x80, u32::from(draw_mask));
+
+    super::streaming::write_streaming(&mut b, dr_off, &[(meshes, &geom_aabbs)], demand)?;
+    let (sys, gfx) = b.finish();
+    Ok(Rsc8Container::from_segments(
+        ResourceKind::Drawable.version(),
+        sys,
+        gfx,
+    )?)
+}
+
+/// Write one geometry record with its vertex and index buffers and return its offset.
+pub(crate) fn write_geometry(
+    b: &mut SegmentBuilder,
+    vb_bytes: &[u8],
+    layout: &VertexLayout,
+    mesh: &DrawableMeshInput,
+) -> Result<usize, ModelError> {
+    let vb_gfx_off = b.push_gfx(vb_bytes);
+
+    let (ib_struct, ib_bytes) =
+        ClusteredIndexBuffer::build_greedy(&mesh.triangles, &mesh.vertices.positions, false)?;
+    let ib_gfx_off = b.push_gfx(&ib_bytes);
+
+    let g_off = b.alloc_sys(GeometryRecord::SIZE);
+    let vb_off = g_off + 0x50; // embedded 80B VB record
+    b.write_sys_ptr(g_off + 0x08, vb_off);
+    write_u32(&mut b.sys, vb_off + 0x08, (vb_bytes.len() / 4) as u32);
+    write_u16(&mut b.sys, vb_off + 0x0C, 4);
+    write_u16(&mut b.sys, vb_off + 0x0E, 0x0009);
+    write_u64(&mut b.sys, vb_off + 0x10, 0x0000_1601);
+    b.write_gfx_ptr(vb_off + 0x18, vb_gfx_off);
+    // 32-byte sgaBufferResourceView descriptor (required by GPU draw pass `sub_144EE0570` @ +0x28).
+    let vb_srv_off = b.alloc_sys(32);
+    write_u64(&mut b.sys, vb_srv_off + 0x10, 0xFFFF_FFFF_FFFF_0214);
+    b.write_sys_ptr(vb_off + 0x28, vb_srv_off);
+
+    let layout_off = b.push_sys(&layout.to_bytes());
+    b.write_sys_ptr(vb_off + 0x40, layout_off);
+
+    let desc_off = b.alloc_sys(16);
+    let ib_off = b.alloc_sys(64);
+    write_u32(&mut b.sys, ib_off + 0x08, (ib_bytes.len() / 4) as u32);
+    write_u16(&mut b.sys, ib_off + 0x0C, 4);
+    write_u16(&mut b.sys, ib_off + 0x0E, 0x0008);
+    write_u64(&mut b.sys, ib_off + 0x10, 0x0000_1380);
+    b.write_gfx_ptr(ib_off + 0x18, ib_gfx_off);
+    let ib_srv_off = b.alloc_sys(32);
+    write_u64(&mut b.sys, ib_srv_off + 0x10, 0xFFFF_FFFF_FFFF_0214);
+    b.write_sys_ptr(ib_off + 0x28, ib_srv_off);
+
+    b.write_sys_ptr(desc_off, ib_off);
+    write_u16(&mut b.sys, desc_off + 8, ib_struct.clusters.len() as u16);
+    write_u16(&mut b.sys, desc_off + 10, ib_struct.triangles.len() as u16);
+    let bind_flags = 0x80u32 | ((ib_struct.refs.len() as u32) << 8);
+    write_u32(&mut b.sys, desc_off + 12, bind_flags);
+
+    b.write_sys_ptr(g_off + 0x40, desc_off);
+    Ok(g_off)
+}
+
+/// Point the model at `m_off` to its geometries, their bounds and their shader indices.
+pub(crate) fn link_geometries(
+    b: &mut SegmentBuilder,
+    m_off: usize,
+    geom_offs: &[usize],
+    geom_aabbs: &[Aabb],
+    shaders: &[u16],
+) {
     let ga_off = b.alloc_sys(geom_offs.len() * 8);
     for (i, &go) in geom_offs.iter().enumerate() {
         b.write_sys_ptr(ga_off + i * 8, go);
@@ -556,11 +601,12 @@ pub(crate) fn write_static_materials(
     b.write_sys_ptr(m_off + 0x08, ga_off);
     write_u16(&mut b.sys, m_off + 0x10, geom_offs.len() as u16);
     write_u16(&mut b.sys, m_off + 0x12, geom_offs.len() as u16);
-    write_u16(&mut b.sys, m_off + 0x16, 1);
-    write_u32(&mut b.sys, m_off + 0x30, 0x2400);
-    write_u16(&mut b.sys, m_off + 0x34, 0x02FF);
     write_u16(&mut b.sys, m_off + 0x36, geom_offs.len() as u16);
 
+    let mut total_aabb = Aabb::empty();
+    for &ga in geom_aabbs {
+        total_aabb.merge(ga);
+    }
     let bounds_count = if geom_aabbs.len() > 1 {
         geom_aabbs.len() + 1
     } else {
@@ -583,40 +629,30 @@ pub(crate) fn write_static_materials(
     }
     b.write_sys_ptr(m_off + 0x18, bounds_off);
 
-    let sm_off = b.alloc_sys((meshes.len().max(1)) * 2);
-    for (i, mesh) in meshes.iter().enumerate() {
-        write_u16(&mut b.sys, sm_off + i * 2, mesh.shader_index);
+    let sm_off = b.alloc_sys((shaders.len().max(1)) * 2);
+    for (i, &shader) in shaders.iter().enumerate() {
+        write_u16(&mut b.sys, sm_off + i * 2, shader);
     }
     b.write_sys_ptr(m_off + 0x20, sm_off);
+}
 
-    let lod_off = b.alloc_sys(16);
+/// Point the LOD record at `lod_off` to its one model.
+pub(crate) fn link_model(b: &mut SegmentBuilder, lod_off: usize, m_off: usize) {
     let ma_off = b.alloc_sys(8);
     b.write_sys_ptr(ma_off, m_off);
     b.write_sys_ptr(lod_off, ma_off);
     write_u16(&mut b.sys, lod_off + 8, 1);
     write_u16(&mut b.sys, lod_off + 10, 1);
-    b.write_sys_ptr(dr_off + 0x50, lod_off);
+}
 
-    // Drawable bounds & LOD distances
-    if total_aabb.is_valid() {
-        write_f32(&mut b.sys, dr_off + 0x2C, total_aabb.radius());
-        for (k, center) in total_aabb.center().into_iter().enumerate() {
-            write_f32(&mut b.sys, dr_off + 0x20 + k * 4, center);
-            write_f32(&mut b.sys, dr_off + 0x30 + k * 4, total_aabb.min[k]);
-            write_f32(&mut b.sys, dr_off + 0x40 + k * 4, total_aabb.max[k]);
+/// Write the drawable's centre, radius and box. An empty box leaves them untouched.
+pub(crate) fn write_drawable_bounds(sys: &mut [u8], dr_off: usize, aabb: Aabb) {
+    if aabb.is_valid() {
+        write_f32(sys, dr_off + 0x2C, aabb.radius());
+        for (k, center) in aabb.center().into_iter().enumerate() {
+            write_f32(sys, dr_off + 0x20 + k * 4, center);
+            write_f32(sys, dr_off + 0x30 + k * 4, aabb.min[k]);
+            write_f32(sys, dr_off + 0x40 + k * 4, aabb.max[k]);
         }
     }
-    write_f32(&mut b.sys, dr_off + 0x70, distance);
-    write_f32(&mut b.sys, dr_off + 0x74, 9998.0);
-    write_f32(&mut b.sys, dr_off + 0x78, 9998.0);
-    write_f32(&mut b.sys, dr_off + 0x7C, 9998.0);
-    write_u32(&mut b.sys, dr_off + 0x80, u32::from(draw_mask));
-
-    super::streaming::write_streaming(&mut b, dr_off, meshes, &geom_aabbs, demand)?;
-    let (sys, gfx) = b.finish();
-    Ok(Rsc8Container::from_segments(
-        ResourceKind::Drawable.version(),
-        sys,
-        gfx,
-    )?)
 }

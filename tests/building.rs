@@ -1711,3 +1711,174 @@ fn bundles_a_stream_resource_and_checks_collision() {
     assert!(!dir.join("inverted").exists());
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// The triangle source with shaders named `spec` and `emissive`, and three LODs: high and low
+/// on `emissive`, medium a second model of the same geometry on `spec`.
+fn three_lod_source() -> Vec<u8> {
+    let mut d = triangle();
+    set(&mut d, 1024 + 8, joaat_lower("spec"));
+    set(&mut d, 1088 + 8, joaat_lower("emissive"));
+    sys(&mut d, 88, 1600);
+    sys(&mut d, 1600, 1616);
+    set(&mut d, 1608, 0x10001);
+    sys(&mut d, 1616, 1632);
+    sys(&mut d, 1632 + 8, 464);
+    set(&mut d, 1632 + 16, 0x10001);
+    sys(&mut d, 1632 + 32, 1680);
+    sys(&mut d, 96, 320);
+    d
+}
+
+/// An RSC8 drawable template from the existing writer: three shaders with texture keys
+/// 0x11, 0x22 and 0x33, and `lods` levels sharing one LOD list at 4, 8 and 9998 m.
+fn glow_template(lods: usize) -> Vec<u8> {
+    use americasm_assetconv::model::{
+        drawable::{DrawableMeshInput, write_standalone_drawable},
+        geometry::{DecodedVertices, compute_pos_quantisation},
+    };
+    use americasm_assetconv::rsc::{read_u64, write_f32, write_u64};
+    let positions = vec![[0., 0., 0.], [0.067, 0., 0.], [0., 0., 0.145]];
+    let (pos_bias, pos_scale, thin_axis) = compute_pos_quantisation(&positions);
+    let mesh = DrawableMeshInput {
+        vertices: DecodedVertices {
+            positions,
+            normals: vec![[0., 1., 0.]; 3],
+            tangents: vec![],
+            uvs: [vec![[0., 0.], [1., 0.], [0., 1.]], vec![], vec![], vec![]],
+            colors: [vec![[255; 4]; 3], vec![], vec![]],
+            blend_weights: vec![],
+            blend_indices: vec![],
+            second_tangents: vec![],
+            has_slot33: false,
+            pos_bias,
+            pos_scale,
+            thin_axis,
+            uv_scale: 4.,
+        },
+        triangles: vec![[0, 1, 2]],
+        shader_index: 2,
+    };
+    let mut container =
+        write_standalone_drawable("glow_template", &[mesh], &[0x11, 0x22, 0x33]).unwrap();
+    let lod = read_u64(&container.sys, 0x50);
+    for (level, distance) in [4., 8., 9998.].into_iter().enumerate().take(lods) {
+        write_u64(&mut container.sys, 0x50 + 8 * level, lod);
+        write_f32(&mut container.sys, 0x70 + 4 * level, distance);
+    }
+    container.to_rsc8_bytes().unwrap()
+}
+
+fn replace(dir: &Path, manifest: &str, output: &str) -> std::process::Output {
+    fs::write(dir.join("manifest.tsv"), manifest).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_americasm-assetconv"))
+        .current_dir(dir)
+        .args(["replace", "bnana_phone", "manifest.tsv", output])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn replaces_a_drawable_templates_geometry_and_keeps_its_textures() {
+    use americasm_assetconv::{model::drawable::Drawable, rsc::header::Rsc8Container};
+    let dir = std::env::temp_dir().join(format!("assetconv-replace-{}", std::process::id()));
+    fs::create_dir_all(dir.join("templates")).unwrap();
+    fs::write(dir.join("screen.ydr"), resource(165, three_lod_source())).unwrap();
+    fs::write(dir.join("templates/glow.zdr"), glow_template(3)).unwrap();
+    let row = "templates/glow.zdr\tscreen.ydr\t-\tspec=0,emissive=2\n";
+    let result = replace(&dir, &format!("# glow\n\n{row}"), "out");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let toml = fs::read_to_string(dir.join("out/resource.toml")).unwrap();
+    let bytes = fs::read(dir.join("out/stream/glow.zdr")).unwrap();
+    let mut entries: Vec<_> = fs::read_dir(dir.join("out/stream"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    entries.sort();
+    let report = String::from_utf8(result.stdout).unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+
+    assert!(toml.contains("assets = [\"stream/glow.zdr\"]"), "{toml}");
+    assert_eq!(entries, ["glow.zdr"]);
+    let output = Rsc8Container::from_rsc8_bytes(&bytes).unwrap();
+    let dr = Drawable::parse(&output.sys, output.gfx.len(), 0).unwrap();
+    let lods: Vec<_> = dr
+        .lods
+        .iter()
+        .map(|l| (l.distance, l.models[0].geometries[0].shader_index))
+        .collect();
+    assert_eq!(lods, [(4., 2), (8., 0), (9998., 2)]);
+    let geometry = &dr.lods[1].models[0].geometries[0];
+    let vertices = geometry.decode_vertices(&output.gfx).unwrap();
+    for (got, want) in vertices
+        .positions
+        .iter()
+        .zip([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]])
+    {
+        assert!((0..3).all(|k| (got[k] - want[k]).abs() <= 0.001), "{got:?}");
+    }
+    for (uv, want) in vertices.uvs[0].iter().zip([-5.25, 0.75]) {
+        assert!((uv[0] - want).abs() <= 0.0001 || (uv[1] - want).abs() <= 0.0001);
+    }
+    let keys: Vec<u64> = dr
+        .shader_group
+        .unwrap()
+        .shaders
+        .iter()
+        .map(|s| s.textures[0].as_ref().unwrap().asset_key)
+        .collect();
+    assert_eq!(keys, [0x11, 0x22, 0x33]);
+    assert!(
+        report.contains("glow.zdr lods=3 lod0_vertices=3 lod0_triangles=1 lod1_vertices=3 lod1_triangles=1 lod2_vertices=3 lod2_triangles=1"),
+        "{report}"
+    );
+    assert!(
+        report.contains("source_bounds=[0.0, 0.0, 0.0]..[1.0, 1.0, 0.0]")
+            && report.contains("template_bounds=[0.0, 0.0, 0.0]..[0.067, 0.0, 0.145]"),
+        "{report}"
+    );
+}
+
+#[test]
+fn replace_refuses_bad_rows_before_any_output() {
+    let dir = std::env::temp_dir().join(format!("assetconv-refuse-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("screen.ydr"), resource(165, three_lod_source())).unwrap();
+    fs::write(dir.join("glow.zdr"), glow_template(3)).unwrap();
+    fs::write(dir.join("short.zdr"), glow_template(1)).unwrap();
+    let row = |template: &str, mapping: &str| format!("{template}\tscreen.ydr\t-\t{mapping}\n");
+    for (manifest, reason) in [
+        (row("glow.zdr", "spec=0"), "has no mapping"),
+        (row("glow.zdr", "spec=0,emissive=3"), "does not exist"),
+        (
+            row("glow.zdr", "spec=0,emissive=2,glass=1"),
+            "used by no geometry",
+        ),
+        (
+            row("short.zdr", "spec=0,emissive=2"),
+            "3 LODs, the template 1",
+        ),
+        (
+            row("glow.zdr", "spec=0,emissive=2") + &row("glow.zdr", "spec=0,emissive=2"),
+            "duplicate output name",
+        ),
+        (
+            "glow.zdr\tscreen.ydr\t-\n".to_owned(),
+            "4 tab-separated columns",
+        ),
+        (row("glow.ydr", "spec=0,emissive=2"), ".zdr or .zft"),
+        (row("glow.zdr", "spec=0,spec=2"), "mapped twice"),
+        (row("glow.zdr", "spec=x"), "invalid template shader index"),
+        ("# nothing\n".to_owned(), "names no assets"),
+    ] {
+        let result = replace(&dir, &manifest, "out");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success(), "accepted {manifest:?}");
+        assert!(stderr.contains(reason), "{manifest:?}: {stderr}");
+        assert!(!dir.join("out").exists(), "{manifest:?}");
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}

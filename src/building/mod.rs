@@ -6,8 +6,10 @@ mod legacy;
 mod lighting;
 mod pack;
 mod partition;
+mod replace;
 mod shared;
 pub use bundle::bundle;
+pub use replace::replace;
 
 use crate::bounds::{self, BoundInfo};
 use crate::codec::murmur3::rage9_asset_key;
@@ -30,6 +32,11 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn load(path: &Path, version: u32) -> Result<crate::rsc7::Resource> {
+    Ok(decode(&read_input(path)?, version)?)
+}
+
+/// Read an input file of at most 256 MiB.
+fn read_input(path: &Path) -> Result<Vec<u8>> {
     let mut file = Vec::new();
     const LIMIT: u64 = 256 * 1024 * 1024;
     fs::File::open(path)?
@@ -38,7 +45,7 @@ fn load(path: &Path, version: u32) -> Result<crate::rsc7::Resource> {
     if file.len() as u64 > LIMIT {
         return Err("oversized building input".into());
     }
-    Ok(decode(&file, version)?)
+    Ok(file)
 }
 
 fn pool(

@@ -65,6 +65,26 @@ impl SegmentBuilder {
         off
     }
 
+    /// Copy bytes into the system segment at the next offset congruent to `phase` modulo 16.
+    /// Tagged pointers keep their low bits when a block keeps its phase.
+    pub fn place_sys(&mut self, bytes: &[u8], phase: usize) -> usize {
+        let off = align_up(self.sys.len(), ALIGN) + phase % ALIGN;
+        self.sys.resize(off, 0);
+        self.sys.extend_from_slice(bytes);
+        remember_crossing(&mut self.sys_crossing, off, self.sys.len());
+        off
+    }
+
+    /// Copy bytes into the graphics segment at the next offset congruent to `phase` modulo 16.
+    pub fn place_gfx(&mut self, bytes: &[u8], phase: usize) -> usize {
+        let off = align_up(self.gfx.len(), ALIGN) + phase % ALIGN;
+        self.gfx.resize(off, 0);
+        self.gfx.extend_from_slice(bytes);
+        self.gfx.resize(align_up(self.gfx.len(), ALIGN), 0);
+        remember_crossing(&mut self.gfx_crossing, off, self.gfx.len());
+        off
+    }
+
     /// Write a system virtual pointer (`SYS_BASE + target_off`) at `field_off` in `sys`.
     pub fn write_sys_ptr(&mut self, field_off: usize, target_off: usize) {
         write_u64(&mut self.sys, field_off, SYS_BASE + target_off as u64);
