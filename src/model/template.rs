@@ -45,13 +45,7 @@ pub(crate) fn blocks(
 impl Template {
     /// Read an RSC8 file as a template of `kind`.
     pub fn read(bytes: &[u8], kind: ResourceKind) -> Result<Self, ModelError> {
-        Self::from_container(Rsc8Container::from_rsc8_bytes(bytes)?, kind)
-    }
-
-    pub fn from_container(
-        container: Rsc8Container,
-        kind: ResourceKind,
-    ) -> Result<Self, ModelError> {
+        let container = Rsc8Container::from_rsc8_bytes(bytes)?;
         container.header.validate_kind(kind)?;
         let drawable =
             Drawable::parse(&container.sys, container.gfx.len(), drawable_offset(kind)?)?;
@@ -64,8 +58,11 @@ impl Template {
         })
     }
 
-    /// The LOD lists a replacement can fill, in level order: those that hold a model.
-    pub fn lods(&self) -> impl Iterator<Item = &LodRecord> {
-        self.drawable.lods.iter().filter(|l| !l.models.is_empty())
+    /// The LOD list at `level`, if it holds a model a replacement can fill.
+    pub fn lod(&self, level: usize) -> Option<&LodRecord> {
+        self.drawable
+            .lods
+            .iter()
+            .find(|l| l.level == level && !l.models.is_empty())
     }
 }

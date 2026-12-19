@@ -20,6 +20,15 @@ fn remember_crossing(previous: &mut usize, offset: usize, end: usize) {
     }
 }
 
+/// Copy `bytes` to the end of `segment` at the next offset congruent to `phase` modulo 16.
+fn place(segment: &mut Vec<u8>, crossing: &mut usize, bytes: &[u8], phase: usize) -> usize {
+    let off = align_up(segment.len(), ALIGN) + phase % ALIGN;
+    segment.resize(off, 0);
+    segment.extend_from_slice(bytes);
+    remember_crossing(crossing, off, segment.len());
+    off
+}
+
 fn mapped_len(len: usize, crossing: usize) -> usize {
     if crossing != 0 && len / BIG_CHUNK_UNIT * BIG_CHUNK_UNIT == crossing {
         align_up(len, BIG_CHUNK_UNIT)
@@ -68,20 +77,14 @@ impl SegmentBuilder {
     /// Copy bytes into the system segment at the next offset congruent to `phase` modulo 16.
     /// Tagged pointers keep their low bits when a block keeps its phase.
     pub fn place_sys(&mut self, bytes: &[u8], phase: usize) -> usize {
-        let off = align_up(self.sys.len(), ALIGN) + phase % ALIGN;
-        self.sys.resize(off, 0);
-        self.sys.extend_from_slice(bytes);
-        remember_crossing(&mut self.sys_crossing, off, self.sys.len());
-        off
+        place(&mut self.sys, &mut self.sys_crossing, bytes, phase)
     }
 
     /// Copy bytes into the graphics segment at the next offset congruent to `phase` modulo 16.
     pub fn place_gfx(&mut self, bytes: &[u8], phase: usize) -> usize {
-        let off = align_up(self.gfx.len(), ALIGN) + phase % ALIGN;
-        self.gfx.resize(off, 0);
-        self.gfx.extend_from_slice(bytes);
+        let off = place(&mut self.gfx, &mut self.gfx_crossing, bytes, phase);
+        // Padding to 16 cannot cross a 64 KiB boundary: boundaries are multiples of 16.
         self.gfx.resize(align_up(self.gfx.len(), ALIGN), 0);
-        remember_crossing(&mut self.gfx_crossing, off, self.gfx.len());
         off
     }
 

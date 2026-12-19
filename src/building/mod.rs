@@ -7,6 +7,7 @@ mod lighting;
 mod pack;
 mod partition;
 mod replace;
+mod resource_folder;
 mod shared;
 pub use bundle::bundle;
 pub use replace::replace;
@@ -30,6 +31,9 @@ use std::{
     path::Path,
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// The RSC7 version of a GTA 5 drawable (YDR).
+const YDR_VERSION: u32 = 165;
 
 fn load(path: &Path, version: u32) -> Result<crate::rsc7::Resource> {
     Ok(decode(&read_input(path)?, version)?)
@@ -272,7 +276,7 @@ fn build_with_parents(
             "use a lowercase ASCII asset stem of 1-63 letters, digits or underscores".into(),
         );
     }
-    let drawable = load(ydr, 165)?;
+    let drawable = load(ydr, YDR_VERSION)?;
     let collision = bounds::drawable(&drawable).transpose();
     let source = legacy::import(name, &drawable, &load(ytd, 13)?, parents)?;
     let mut bounds = Aabb::empty();

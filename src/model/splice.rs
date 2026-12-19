@@ -1,33 +1,37 @@
 //! Replace a template drawable's geometry and keep every other block.
 //!
-//! The source LODs fill the template's LOD lists in order; template LODs the source does not
-//! fill are emptied, and the LOD switch distances stay. Each new model copies its template
-//! model's header. Each new geometry carries the vertex streams of a template geometry on its
-//! shader, so the template's shaders read what they expect. Blocks no longer reachable are
-//! dropped; kept blocks are copied in runs that keep their offsets modulo 16, so tagged
+//! The source LODs fill the template's LOD lists level by level: source high detail fills the
+//! template's high detail list, source medium its medium, and so on. Template LODs the source
+//! does not fill are emptied, and the LOD switch distances stay. Each new model copies its
+//! template model's header. Each new geometry carries the vertex streams of a template geometry
+//! on its shader, so the template's shaders read what they expect. Blocks no longer reachable
+//! are dropped; kept blocks are copied in runs that keep their offsets modulo 16, so tagged
 //! pointers and data shared between neighbouring blocks survive the relink.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::model::drawable::{
-    Drawable, DrawableMeshInput, GeometryRecord, ModelRecord, link_geometries, link_model,
-    write_drawable_bounds, write_geometry,
+    Drawable, DrawableMeshInput, GeometryRecord, LodRecord, ModelRecord, link_geometries,
+    link_model, write_drawable_bounds, write_geometry,
 };
 use crate::model::geometry::{
-    DecodedVertices, compute_pos_quantisation, encode_packed_normal, encode_soa_vertices,
-    ortho_basis,
+    DecodedVertices, VertexLayout, compute_pos_quantisation, encode_packed_normal,
+    encode_soa_vertices, ortho_basis,
 };
-use crate::model::streaming::write_streaming;
+use crate::model::streaming::{
+    STREAMING_FIELD, STREAMING_FLAGS, expected_streaming, read_streaming, write_streaming,
+};
 use crate::model::template::{Template, blocks, drawable_offset};
-use crate::model::{Aabb, ModelError, TextureDemand, decode_opt_sys_ptr};
+use crate::model::{Aabb, ModelError, TextureDemand};
 use crate::rsc::block_graph::{BlockGraph, PtrFixup};
 use crate::rsc::header::Rsc8Container;
 use crate::rsc::relinker::SegmentBuilder;
-use crate::rsc::{read_u16, read_u32, read_u64, write_u32, write_u64};
+use crate::rsc::{read_u32, write_u32, write_u64};
 
-/// Drawable fields that point into its geometry: the four LOD lists and the streaming table.
+/// Drawable fields that point into its geometry: the four LOD lists, in level order.
 const LOD_FIELDS: [usize; 4] = [0x50, 0x58, 0x60, 0x68];
-const STREAMING_FIELD: usize = 0xb0;
+/// Drawable field holding the four LOD switch distances.
+const LOD_DISTANCES: usize = 0x70;
 /// Model fields the splice rewrites: geometries, their bounds and their shader indices.
 const MODEL_LINKS: [usize; 3] = [0x08, 0x18, 0x20];
 /// Drawable fields recomputed from the new geometry: centre, radius, minimum and maximum.
@@ -38,6 +42,12 @@ const MAX_UV_ERROR: f32 = 0.0001;
 
 fn invalid(message: impl Into<String>) -> ModelError {
     ModelError::Invalid(message.into())
+}
+
+fn level_name(level: usize) -> String {
+    ["high", "medium", "low", "very low"]
+        .get(level)
+        .map_or_else(|| format!("level {level}"), |name| format!("{name} detail"))
 }
 
 /// The vertex streams of a template geometry.
@@ -66,46 +76,58 @@ fn most_common(values: &[[u8; 4]]) -> [u8; 4] {
 
 impl Streams {
     fn of(geometry: &GeometryRecord, gfx: &[u8]) -> Result<Self, ModelError> {
+        type L = VertexLayout;
         let l = &geometry.layout;
-        if l.sizes[16] != 0 || l.sizes[20] != 0 {
+        if l.sizes[L::BLEND_WEIGHTS] != 0 || l.sizes[L::BLEND_INDICES] != 0 {
             return Err(invalid("skinned templates are not supported yet"));
         }
         let v = geometry.decode_vertices(gfx)?;
-        let color = |set: usize| (l.sizes[24 + set] == 4).then(|| most_common(&v.colors[set]));
+        let color =
+            |set: usize| (l.sizes[L::COLORS + set] == 4).then(|| most_common(&v.colors[set]));
         Ok(Self {
-            normal: l.sizes[4] == 4,
-            tangent: l.sizes[4] == 4 && l.formats[4] == 41,
-            second_tangent: l.sizes[9] == 4,
-            uvs: std::array::from_fn(|i| l.sizes[28 + i] != 0),
-            color0: l.sizes[24] == 4,
+            normal: l.sizes[L::NORMAL] == 4,
+            tangent: l.sizes[L::NORMAL] == 4 && l.formats[L::NORMAL] == L::NORMAL_TANGENT,
+            second_tangent: l.sizes[L::SECOND_TANGENT] == 4,
+            uvs: std::array::from_fn(|i| l.sizes[L::UVS + i] != 0),
+            color0: l.sizes[L::COLORS] == 4,
             colors: [color(1), color(2)],
-            slot33: l.sizes[33] == 8,
+            slot33: l.sizes[L::SLOT33] == 8,
         })
     }
 }
 
 /// What a replacement writes, checked against the template before any output.
-struct Plan {
-    streams: BTreeMap<u16, Streams>,
+struct Plan<'a> {
+    /// Each template LOD list a source LOD fills, with that LOD's meshes, in level order.
+    filled: Vec<(&'a LodRecord, &'a [DrawableMeshInput])>,
+    /// Per template shader: the streams its new geometry carries, and the stream slots of the
+    /// template geometry they come from.
+    streams: BTreeMap<u16, (Streams, [bool; 52])>,
 }
 
-impl Plan {
-    fn new(template: &Template, lods: &[Vec<DrawableMeshInput>]) -> Result<Self, ModelError> {
-        if lods.is_empty() || lods.iter().any(Vec::is_empty) {
-            return Err(invalid("every source LOD needs geometry"));
+impl<'a> Plan<'a> {
+    /// `lods` holds the source's LOD lists by level; an empty list is a level the source lacks.
+    fn new(template: &'a Template, lods: &'a [Vec<DrawableMeshInput>]) -> Result<Self, ModelError> {
+        if lods.iter().all(Vec::is_empty) {
+            return Err(invalid("the source has no geometry"));
         }
         if template.drawable.lods.iter().any(|l| l.models.len() > 1) {
             return Err(invalid("a template LOD has more than one model"));
         }
-        let available = template.lods().count();
-        if lods.len() > available {
-            return Err(invalid(format!(
-                "the source has {} LODs, the template {available}",
-                lods.len()
-            )));
+        let mut filled = Vec::new();
+        for (level, meshes) in lods.iter().enumerate().filter(|(_, m)| !m.is_empty()) {
+            let lod = template.lod(level).ok_or_else(|| {
+                invalid(format!(
+                    "the source has a {} LOD, but the template has no model at that level",
+                    level_name(level)
+                ))
+            })?;
+            filled.push((lod, meshes.as_slice()));
         }
         let geometries: Vec<&GeometryRecord> = template
-            .lods()
+            .drawable
+            .lods
+            .iter()
             .flat_map(|l| &l.models)
             .flat_map(|m| &m.geometries)
             .collect();
@@ -129,19 +151,25 @@ impl Plan {
             if streams.contains_key(&index) {
                 continue;
             }
-            // A geometry on the same shader, else any: the template's shaders read these streams.
+            // The template's shaders read the streams of their own geometry.
             let geometry = geometries
                 .iter()
                 .find(|g| g.shader_index == index)
-                .or(geometries.first())
-                .ok_or_else(|| invalid("the template has no geometry"))?;
-            streams.insert(index, Streams::of(geometry, gfx)?);
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "template shader {index} is used by no template geometry, \
+                         so the vertex streams it reads are unknown"
+                    ))
+                })?;
+            let slots = geometry.layout.present();
+            streams.insert(index, (Streams::of(geometry, gfx)?, slots));
         }
-        Ok(Self { streams })
+        Ok(Self { filled, streams })
     }
 
+    /// `mesh` with the streams of its template shader.
     fn conform(&self, mesh: &DrawableMeshInput) -> Result<DrawableMeshInput, ModelError> {
-        conform(mesh, &self.streams[&mesh.shader_index])
+        conform(mesh, &self.streams[&mesh.shader_index].0)
     }
 }
 
@@ -291,7 +319,8 @@ fn block_at(graph: &BlockGraph, offset: usize) -> Result<usize, ModelError> {
         .ok_or_else(|| invalid(format!("no block starts at {offset:#x}")))
 }
 
-/// Whether `field` of `block` is one of the drawable's links into its geometry.
+/// Whether `field` of `block` is one of the drawable's links into its geometry: its LOD lists
+/// and its streaming table.
 fn geometry_link(
     graph: &BlockGraph,
     drawable: usize,
@@ -336,9 +365,13 @@ fn reachable(
 /// The template model fixups a new model keeps, such as its bone palette.
 fn model_fixups(graph: &BlockGraph, model: usize) -> impl Iterator<Item = &PtrFixup> {
     graph.blocks[model].fixups.iter().filter(|f| {
-        let (PtrFixup::Sys { field_offset, .. } | PtrFixup::Gfx { field_offset, .. }) = **f;
-        field_offset < ModelRecord::SIZE && !MODEL_LINKS.contains(&field_offset)
+        f.field_offset() < ModelRecord::SIZE && !MODEL_LINKS.contains(&f.field_offset())
     })
+}
+
+/// Runs of consecutive indices in ascending `indices`.
+fn runs(indices: &[usize]) -> impl Iterator<Item = &[usize]> {
+    indices.chunk_by(|a, b| *b == a + 1)
 }
 
 /// The template's graphics segment cut at every graphics pointer.
@@ -376,24 +409,18 @@ impl GfxRanges {
         gfx: &[u8],
         kept: &BTreeSet<usize>,
     ) -> BTreeMap<usize, usize> {
+        let indices: Vec<usize> = (0..self.starts.len())
+            .filter(|&i| kept.contains(&self.starts[i]))
+            .collect();
         let mut at = BTreeMap::new();
-        let mut i = 0;
-        while i < self.starts.len() {
-            if !kept.contains(&self.starts[i]) {
-                i += 1;
-                continue;
+        for run in runs(&indices) {
+            let starts = &self.starts[run[0]..=run[run.len() - 1]];
+            let first = starts[0];
+            let end = self.end(starts[starts.len() - 1]);
+            let placed = b.place_gfx(&gfx[first..end], first);
+            for &s in starts {
+                at.insert(s, placed + s - first);
             }
-            let first = self.starts[i];
-            let mut j = i;
-            while j + 1 < self.starts.len() && kept.contains(&self.starts[j + 1]) {
-                j += 1;
-            }
-            let end = self.end(self.starts[j]);
-            let run = b.place_gfx(&gfx[first..end], first);
-            for &s in &self.starts[i..=j] {
-                at.insert(s, run + s - first);
-            }
-            i = j + 1;
         }
         at
     }
@@ -405,24 +432,18 @@ fn place_blocks(
     graph: &BlockGraph,
     kept: &BTreeSet<usize>,
 ) -> BTreeMap<usize, usize> {
-    let mut at = BTreeMap::new();
     let ids: Vec<usize> = kept.iter().copied().collect();
-    let mut i = 0;
-    while i < ids.len() {
-        let mut j = i;
-        while j + 1 < ids.len() && ids[j + 1] == ids[j] + 1 {
-            j += 1;
-        }
-        let first = graph.blocks[ids[i]].original_offset;
-        let bytes: Vec<u8> = ids[i..=j]
+    let mut at = BTreeMap::new();
+    for run in runs(&ids) {
+        let first = graph.blocks[run[0]].original_offset;
+        let bytes: Vec<u8> = run
             .iter()
             .flat_map(|&id| graph.blocks[id].data.iter().copied())
             .collect();
-        let run = b.place_sys(&bytes, first);
-        for &id in &ids[i..=j] {
-            at.insert(id, run + graph.blocks[id].original_offset - first);
+        let placed = b.place_sys(&bytes, first);
+        for &id in run {
+            at.insert(id, placed + graph.blocks[id].original_offset - first);
         }
-        i = j + 1;
     }
     at
 }
@@ -433,8 +454,22 @@ fn lookup(map: &BTreeMap<usize, usize>, key: usize) -> Result<usize, ModelError>
         .ok_or_else(|| invalid(format!("link to a dropped block {key:#x}")))
 }
 
-/// Replace `template`'s drawable geometry with `lods`, the source LODs in order. Each mesh's
-/// shader index names a template shader.
+/// The bounds of each mesh.
+fn mesh_bounds(meshes: &[DrawableMeshInput]) -> Vec<Aabb> {
+    meshes
+        .iter()
+        .map(|mesh| {
+            let mut aabb = Aabb::empty();
+            for &p in &mesh.vertices.positions {
+                aabb.expand(p);
+            }
+            aabb
+        })
+        .collect()
+}
+
+/// Replace `template`'s drawable geometry with `lods`, the source's LOD lists by level, where an
+/// empty list is a level the source lacks. Each mesh's shader index names a template shader.
 pub fn splice(
     template: &Template,
     lods: &[Vec<DrawableMeshInput>],
@@ -444,10 +479,10 @@ pub fn splice(
     let sys = &template.container.sys;
     let dr = template.drawable.sys_offset;
     let cut = geometry_link(graph, dr)?;
-    let filled: Vec<_> = template.lods().take(lods.len()).collect();
-    let models = filled
+    let models = plan
+        .filled
         .iter()
-        .map(|lod| block_at(graph, lod.models[0].sys_offset))
+        .map(|(lod, _)| block_at(graph, lod.models[0].sys_offset))
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut seeds = vec![0];
@@ -492,9 +527,8 @@ pub fn splice(
     for &id in &kept {
         let base = sys_at[&id];
         for fix in &graph.blocks[id].fixups {
-            let (PtrFixup::Sys { field_offset, .. } | PtrFixup::Gfx { field_offset, .. }) = *fix;
-            if cut(id, field_offset) {
-                write_u64(&mut b.sys, base + field_offset, 0);
+            if cut(id, fix.field_offset()) {
+                write_u64(&mut b.sys, base + fix.field_offset(), 0);
             } else {
                 relink(&mut b, base, fix)?;
             }
@@ -504,21 +538,16 @@ pub fn splice(
     let dr_new = sys_at[&dr_block] + dr - graph.blocks[dr_block].original_offset;
 
     let mut total = Aabb::empty();
-    let mut written = Vec::with_capacity(lods.len());
-    for ((lod, &model), meshes) in filled.iter().zip(&models).zip(lods) {
+    let mut written = Vec::with_capacity(plan.filled.len());
+    for (&(lod, meshes), &model) in plan.filled.iter().zip(&models) {
         let meshes = meshes
             .iter()
             .map(|m| plan.conform(m))
             .collect::<Result<Vec<_>, _>>()?;
+        let aabbs = mesh_bounds(&meshes);
         let mut offsets = Vec::with_capacity(meshes.len());
-        let mut aabbs = Vec::with_capacity(meshes.len());
-        for mesh in &meshes {
-            let mut aabb = Aabb::empty();
-            for &p in &mesh.vertices.positions {
-                aabb.expand(p);
-            }
+        for (mesh, &aabb) in meshes.iter().zip(&aabbs) {
             total.merge(aabb);
-            aabbs.push(aabb);
             let (vb, layout) = encode_soa_vertices(&mesh.vertices);
             offsets.push(write_geometry(&mut b, &vb, &layout, mesh)?);
         }
@@ -541,8 +570,12 @@ pub fn splice(
         .map(|(m, a)| (m.as_slice(), a.as_slice()))
         .collect();
     write_streaming(&mut b, dr_new, &tables, TextureDemand::Measured)?;
-    // The word after the streaming pointer stays the template's.
-    write_u32(&mut b.sys, dr_new + 0xb8, read_u32(sys, dr + 0xb8));
+    // The writer stamps its own streaming flags; the template keeps its own.
+    write_u32(
+        &mut b.sys,
+        dr_new + STREAMING_FLAGS,
+        read_u32(sys, dr + STREAMING_FLAGS),
+    );
     write_drawable_bounds(&mut b.sys, dr_new, total);
     let (sys, gfx) = b.finish();
     Ok(Rsc8Container::from_segments(
@@ -555,6 +588,7 @@ pub fn splice(
 /// Counts of one written LOD.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LodCounts {
+    pub level: usize,
     pub vertices: usize,
     pub triangles: usize,
 }
@@ -562,6 +596,7 @@ pub struct LodCounts {
 /// What [`verify`] measured.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpliceCheck {
+    /// The written LODs, in level order.
     pub lods: Vec<LodCounts>,
     pub position_error: f32,
     pub uv_error: f32,
@@ -582,14 +617,11 @@ fn max_error<const N: usize>(a: &[[f32; N]], b: &[[f32; N]]) -> Result<f32, Mode
     Ok(error)
 }
 
-fn present(layout: &crate::model::geometry::VertexLayout) -> [bool; 52] {
-    layout.sizes.map(|s| s != 0)
-}
-
 /// Check `output` is `template` with its drawable geometry replaced by `lods`: per LOD the
-/// source geometry within 1 mm and 0.0001 UV on its shader with the template's streams, the
-/// template's LOD distances, bounds and streaming metadata from the new geometry, and every
-/// block outside the geometry identical to the template's but for its relinked pointers.
+/// source geometry within 1 mm and 0.0001 UV on its shader with the stream slots of the
+/// template's geometry on that shader, the template's LOD distances, bounds and the whole
+/// streaming table from the new geometry, and every block outside the geometry identical to
+/// the template's but for its relinked pointers.
 pub fn verify(
     template: &Template,
     output: &Rsc8Container,
@@ -601,12 +633,15 @@ pub fn verify(
     }
     let dr = drawable_offset(template.kind)?;
     let drawable = Drawable::parse(&output.sys, output.gfx.len(), dr)?;
-    if output.sys[dr + 0x70..dr + 0x80] != template.container.sys[dr + 0x70..dr + 0x80] {
+    let distances = |sys: &[u8]| sys[dr + LOD_DISTANCES..][..16].to_vec();
+    if distances(&output.sys) != distances(&template.container.sys) {
         return Err(invalid("LOD distances changed"));
     }
-    let filled: Vec<usize> = template.lods().take(lods.len()).map(|l| l.level).collect();
+    let filled: Vec<usize> = plan.filled.iter().map(|(l, _)| l.level).collect();
     if drawable.lods.iter().map(|l| l.level).collect::<Vec<_>>() != filled {
-        return Err(invalid("LOD lists do not hold the source LODs"));
+        return Err(invalid(
+            "LOD lists do not hold the source LODs at their levels",
+        ));
     }
     let mut check = SpliceCheck {
         lods: Vec::new(),
@@ -614,20 +649,23 @@ pub fn verify(
         uv_error: 0.,
         bounds: Aabb::empty(),
     };
-    for (lod, meshes) in drawable.lods.iter().zip(lods) {
+    let mut written = Vec::with_capacity(plan.filled.len());
+    for (lod, &(_, meshes)) in drawable.lods.iter().zip(&plan.filled) {
         let [model] = lod.models.as_slice() else {
             return Err(invalid("expected one model per LOD"));
         };
         if model.geometries.len() != meshes.len() {
             return Err(invalid("geometry count changed"));
         }
-        let mut counts = LodCounts::default();
+        let mut counts = LodCounts {
+            level: lod.level,
+            ..LodCounts::default()
+        };
         for (geometry, mesh) in model.geometries.iter().zip(meshes) {
             if geometry.shader_index != mesh.shader_index {
                 return Err(invalid("geometry on the wrong template shader"));
             }
-            let expected = plan.conform(mesh)?;
-            if present(&geometry.layout) != present(&encode_soa_vertices(&expected.vertices).1) {
+            if geometry.layout.present() != plan.streams[&mesh.shader_index].1 {
                 return Err(invalid("vertex streams differ from the template's"));
             }
             let vertices = geometry.decode_vertices(&output.gfx)?;
@@ -647,6 +685,12 @@ pub fn verify(
             counts.triangles += mesh.triangles.len();
         }
         check.lods.push(counts);
+        let conformed = meshes
+            .iter()
+            .map(|m| plan.conform(m))
+            .collect::<Result<Vec<_>, _>>()?;
+        let aabbs = mesh_bounds(&conformed);
+        written.push((conformed, aabbs));
     }
     if check.position_error > MAX_POSITION_ERROR || check.uv_error > MAX_UV_ERROR {
         return Err(invalid(format!(
@@ -657,55 +701,47 @@ pub fn verify(
     if drawable.bounds != check.bounds || drawable.bounding_radius != check.bounds.radius() {
         return Err(invalid("drawable bounds differ from the new geometry"));
     }
-    check_streaming(&output.sys, dr, &check.lods, lods)?;
-    check_kept(template, output, &blocks(output, &drawable)?, dr)?;
-    Ok(check)
-}
-
-fn check_streaming(
-    sys: &[u8],
-    dr: usize,
-    counts: &[LodCounts],
-    lods: &[Vec<DrawableMeshInput>],
-) -> Result<(), ModelError> {
-    let root = decode_opt_sys_ptr(read_u64(sys, dr + STREAMING_FIELD), sys.len(), "streaming")?
-        .filter(|&r| r + 0x70 <= sys.len())
-        .ok_or_else(|| invalid("no texture streaming table"))?;
-    let geometries: usize = lods.iter().map(Vec::len).sum();
-    if usize::from(read_u16(sys, root + 8)) != 4 * geometries
-        || usize::from(read_u16(sys, root + 24)) != counts.len()
-    {
+    let tables: Vec<(&[DrawableMeshInput], &[Aabb])> = written
+        .iter()
+        .map(|(m, a)| (m.as_slice(), a.as_slice()))
+        .collect();
+    if read_streaming(&output.sys, dr)? != expected_streaming(&tables, TextureDemand::Measured)? {
         return Err(invalid(
             "texture streaming table does not describe the new geometry",
         ));
     }
-    Ok(())
+    check_kept(template, output, &blocks(output, &drawable)?, dr)?;
+    Ok(check)
 }
 
 /// Every block outside the drawable's geometry, compared with the template's in block order.
 fn check_kept(
     template: &Template,
     output: &Rsc8Container,
-    graph: &BlockGraph,
+    output_graph: &BlockGraph,
     dr: usize,
 ) -> Result<(), ModelError> {
-    let ours = &template.graph;
-    let ours_cut = geometry_link(ours, template.drawable.sys_offset)?;
-    let theirs_cut = geometry_link(graph, dr)?;
-    let a: Vec<usize> = reachable(ours, &[0], &ours_cut).into_iter().collect();
-    let b: Vec<usize> = reachable(graph, &[0], &theirs_cut).into_iter().collect();
+    let template_graph = &template.graph;
+    let template_cut = geometry_link(template_graph, template.drawable.sys_offset)?;
+    let output_cut = geometry_link(output_graph, dr)?;
+    let template_ids: Vec<usize> = reachable(template_graph, &[0], &template_cut)
+        .into_iter()
+        .collect();
+    let output_ids: Vec<usize> = reachable(output_graph, &[0], &output_cut)
+        .into_iter()
+        .collect();
     let changed = || invalid("a block outside the drawable's geometry changed");
-    if a.len() != b.len() {
+    if template_ids.len() != output_ids.len() {
         return Err(changed());
     }
-    let index = |ids: &[usize]| -> BTreeMap<usize, usize> {
+    let order = |ids: &[usize]| -> BTreeMap<usize, usize> {
         ids.iter().enumerate().map(|(i, &id)| (id, i)).collect()
     };
-    let (a_index, b_index) = (index(&a), index(&b));
-    let ranges = GfxRanges::new(ours, template.container.gfx.len());
-    let dr_block = block_at(ours, template.drawable.sys_offset)?;
-    for (&x, &y) in a.iter().zip(&b) {
-        let (old, new) = (&ours.blocks[x], &graph.blocks[y]);
+    let (template_order, output_order) = (order(&template_ids), order(&output_ids));
+    let ranges = GfxRanges::new(template_graph, template.container.gfx.len());
+    let dr_block = block_at(template_graph, template.drawable.sys_offset)?;
+    for (&x, &y) in template_ids.iter().zip(&output_ids) {
+        let (old, new) = (&template_graph.blocks[x], &output_graph.blocks[y]);
         let len = old.data.len();
         if new.data.len() < len || new.data[len..].iter().any(|&v| v != 0) {
             return Err(changed());
@@ -717,8 +753,7 @@ fn check_kept(
             }
         };
         for fix in &old.fixups {
-            let (PtrFixup::Sys { field_offset, .. } | PtrFixup::Gfx { field_offset, .. }) = *fix;
-            mark(field_offset, field_offset + 8);
+            mark(fix.field_offset(), fix.field_offset() + 8);
         }
         if x == dr_block {
             let at = template.drawable.sys_offset - old.original_offset;
@@ -731,19 +766,15 @@ fn check_kept(
         if (0..len).any(|i| !skip[i] && old.data[i] != new.data[i]) {
             return Err(changed());
         }
-        let field = |f: &PtrFixup| {
-            let (PtrFixup::Sys { field_offset, .. } | PtrFixup::Gfx { field_offset, .. }) = *f;
-            field_offset
-        };
         let old_links: Vec<&PtrFixup> = old
             .fixups
             .iter()
-            .filter(|f| !ours_cut(x, field(f)))
+            .filter(|f| !template_cut(x, f.field_offset()))
             .collect();
         let new_links: Vec<&PtrFixup> = new
             .fixups
             .iter()
-            .filter(|f| field(f) < len && !theirs_cut(y, field(f)))
+            .filter(|f| f.field_offset() < len && !output_cut(y, f.field_offset()))
             .collect();
         if old_links.len() != new_links.len() {
             return Err(changed());
@@ -762,7 +793,11 @@ fn check_kept(
                         addend: e,
                     },
                 ) => {
-                    f == g && d == e && a_index.get(&t).is_some_and(|i| b_index.get(&u) == Some(i))
+                    f == g
+                        && d == e
+                        && template_order
+                            .get(&t)
+                            .is_some_and(|i| output_order.get(&u) == Some(i))
                 }
                 (
                     PtrFixup::Gfx {
