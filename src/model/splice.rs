@@ -3,10 +3,12 @@
 //! The source LODs fill the template's LOD lists level by level: source high detail fills the
 //! template's high detail list, source medium its medium, and so on. Template LODs the source
 //! does not fill are emptied, and the LOD switch distances stay. Each new model copies its
-//! template model's header. Each new geometry carries the vertex streams of a template geometry
-//! on its shader, so the template's shaders read what they expect. Blocks no longer reachable
-//! are dropped; kept blocks are copied in runs that keep their offsets modulo 16, so tagged
-//! pointers and data shared between neighbouring blocks survive the relink.
+//! template model's header, and each new geometry repeats its bone count. Each new geometry
+//! carries the vertex streams of a template geometry on its shader, so the template's shaders
+//! read what they expect. When the template's geometry is skinned, every vertex of it must
+//! follow one bone with full weight, and every new vertex follows that bone. Blocks no longer
+//! reachable are dropped; kept blocks are copied in runs that keep their offsets modulo 16, so
+//! tagged pointers and data shared between neighbouring blocks survive the relink.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -25,7 +27,7 @@ use crate::model::streaming::{
 use crate::model::template::{Template, blocks, drawable_offset};
 use crate::model::{Aabb, ModelError, TextureDemand};
 use crate::rsc::block_graph::{BlockGraph, PtrFixup};
-use crate::rsc::header::Rsc8Container;
+use crate::rsc::header::{Rsc8Container, read_page_map_counts};
 use crate::rsc::relinker::SegmentBuilder;
 use crate::rsc::{read_u32, write_u32, write_u64};
 
@@ -37,6 +39,14 @@ const LOD_DISTANCES: usize = 0x70;
 const MODEL_LINKS: [usize; 3] = [0x08, 0x18, 0x20];
 /// Drawable fields recomputed from the new geometry: centre, radius, minimum and maximum.
 const DRAWABLE_BOUNDS: [(usize, usize); 2] = [(0x20, 0x3C), (0x40, 0x4C)];
+
+/// Geometry field repeating its model's bone count.
+const GEOMETRY_BONES: usize = 0x2C;
+
+/// Page map fields counting the system and graphics chunks, one byte each.
+const PAGE_MAP_COUNTS: usize = 0x08;
+/// Page map bytes before the chunk addresses the loader writes.
+const PAGE_MAP_HEADER: usize = 16;
 
 /// Texture descriptor field holding its 64-bit key.
 const TEXTURE_KEY: usize = 0x08;
@@ -65,6 +75,9 @@ struct Streams {
     /// Colour sets 1 and 2, each filled with the template geometry's most common value.
     colors: [Option<[u8; 4]>; 2],
     slot33: bool,
+    /// For a skinned template geometry: the bone number every new vertex follows with full
+    /// weight, in four blend weights and four bone numbers per vertex.
+    bone: Option<u8>,
 }
 
 fn most_common(values: &[[u8; 4]]) -> [u8; 4] {
@@ -79,12 +92,15 @@ fn most_common(values: &[[u8; 4]]) -> [u8; 4] {
 }
 
 impl Streams {
-    fn of(geometry: &GeometryRecord, gfx: &[u8]) -> Result<Self, ModelError> {
+    /// The streams of a template `geometry`, skinned to the template's `bone` if it is skinned.
+    fn of(geometry: &GeometryRecord, gfx: &[u8], bone: Option<u8>) -> Result<Self, ModelError> {
         type L = VertexLayout;
         let l = &geometry.layout;
-        if l.sizes[L::BLEND_WEIGHTS] != 0 || l.sizes[L::BLEND_INDICES] != 0 {
-            return Err(invalid("skinned templates are not supported yet"));
-        }
+        let bone = match (is_skinned(l)?, bone) {
+            (false, _) => None,
+            (true, Some(bone)) => Some(bone),
+            (true, None) => return Err(invalid("the template's skinned geometry has no vertices")),
+        };
         let v = geometry.decode_vertices(gfx)?;
         let color =
             |set: usize| (l.sizes[L::COLORS + set] == 4).then(|| most_common(&v.colors[set]));
@@ -96,7 +112,68 @@ impl Streams {
             color0: l.sizes[L::COLORS] == 4,
             colors: [color(1), color(2)],
             slot33: l.sizes[L::SLOT33] == 8,
+            bone,
         })
+    }
+}
+
+/// Whether `layout` is skinned, with four blend weights and four bone numbers per vertex, the
+/// one skin layout a replacement writes.
+fn is_skinned(layout: &VertexLayout) -> Result<bool, ModelError> {
+    type L = VertexLayout;
+    let slots = [
+        L::BLEND_WEIGHTS,
+        L::BLEND_WEIGHTS + 1,
+        L::BLEND_INDICES,
+        L::BLEND_INDICES + 1,
+    ]
+    .map(|slot| (layout.sizes[slot], layout.formats[slot]));
+    match slots {
+        [(0, _), (0, _), (0, _), (0, _)] => Ok(false),
+        [(4, WEIGHTS), (0, _), (4, BONES), (0, _)] => Ok(true),
+        _ => Err(invalid(
+            "a template geometry is skinned other than with four weights and four bone numbers \
+             per vertex",
+        )),
+    }
+}
+
+/// Format of four blend weights, one byte each (R8G8B8A8_UNORM).
+const WEIGHTS: u8 = 0x1C;
+/// Format of four bone numbers, one byte each (R8G8B8A8_UINT).
+const BONES: u8 = 0x1E;
+
+/// The one bone every vertex of the template's skinned `geometries` follows with full weight,
+/// or `None` when no geometry is skinned.
+fn template_bone(geometries: &[&GeometryRecord], gfx: &[u8]) -> Result<Option<u8>, ModelError> {
+    let mut bones = BTreeSet::new();
+    for geometry in geometries {
+        if !is_skinned(&geometry.layout)? {
+            continue;
+        }
+        let v = geometry.decode_vertices(gfx)?;
+        for (weights, indices) in v.blend_weights.iter().zip(&v.blend_indices) {
+            let mut lanes = (0..4).filter(|&i| weights[i] != 0);
+            match (lanes.next(), lanes.next()) {
+                (Some(lane), None) if weights[lane] == 255 => bones.insert(indices[lane]),
+                _ => {
+                    return Err(invalid(
+                        "a template vertex does not follow one bone with full weight",
+                    ));
+                }
+            };
+        }
+    }
+    let mut found = bones.iter();
+    match (found.next(), found.next()) {
+        (bone, None) => Ok(bone.copied()),
+        _ => {
+            let all: Vec<String> = bones.iter().map(u8::to_string).collect();
+            Err(invalid(format!(
+                "the template's geometry uses more than one bone ({})",
+                all.join(", ")
+            )))
+        }
     }
 }
 
@@ -217,9 +294,7 @@ impl<'a> Plan<'a> {
             .flat_map(|m| &m.geometries)
             .collect();
         let gfx = &template.container.gfx;
-        for geometry in &geometries {
-            Streams::of(geometry, gfx)?;
-        }
+        let bone = template_bone(&geometries, gfx)?;
         let shaders = template
             .drawable
             .shader_group
@@ -247,7 +322,7 @@ impl<'a> Plan<'a> {
                     ))
                 })?;
             let slots = geometry.layout.present();
-            streams.insert(index, (Streams::of(geometry, gfx)?, slots));
+            streams.insert(index, (Streams::of(geometry, gfx, bone)?, slots));
         }
         Ok(Self {
             filled,
@@ -326,7 +401,8 @@ fn derive_tangents(v: &DecodedVertices, triangles: &[[u32; 3]]) -> Vec<[f32; 4]>
 }
 
 /// Give a source mesh exactly the streams of `streams`. Positions, normals, the first UV set
-/// and the first colour set come from the source; further UV sets repeat the first.
+/// and the first colour set come from the source; further UV sets repeat the first. Skinned
+/// streams bind every vertex with full weight to their bone.
 fn conform(mesh: &DrawableMeshInput, streams: &Streams) -> Result<DrawableMeshInput, ModelError> {
     let v = &mesh.vertices;
     let n = v.positions.len();
@@ -364,6 +440,10 @@ fn conform(mesh: &DrawableMeshInput, streams: &Streams) -> Result<DrawableMeshIn
         (true, true) => v.colors[0].clone(),
         (true, false) => vec![[255; 4]; n],
     };
+    let (blend_weights, blend_indices) = match streams.bone {
+        None => (Vec::new(), Vec::new()),
+        Some(bone) => (vec![[255, 0, 0, 0]; n], vec![[bone, 0, 0, 0]; n]),
+    };
     let vertices = DecodedVertices {
         positions: v.positions.clone(),
         normals: if streams.normal {
@@ -384,8 +464,8 @@ fn conform(mesh: &DrawableMeshInput, streams: &Streams) -> Result<DrawableMeshIn
             }
         }),
         colors: [color0, fill(streams.colors[0]), fill(streams.colors[1])],
-        blend_weights: Vec::new(),
-        blend_indices: Vec::new(),
+        blend_weights,
+        blend_indices,
         second_tangents,
         has_slot33: streams.slot33,
         pos_bias,
@@ -650,11 +730,14 @@ pub fn splice(
             .map(|m| plan.conform(m))
             .collect::<Result<Vec<_>, _>>()?;
         let aabbs = mesh_bounds(&meshes);
+        let bones = u32::from(lod.models[0].bone_count);
         let mut offsets = Vec::with_capacity(meshes.len());
         for (mesh, &aabb) in meshes.iter().zip(&aabbs) {
             total.merge(aabb);
             let (vb, layout) = encode_soa_vertices(&mesh.vertices);
-            offsets.push(write_geometry(&mut b, &vb, &layout, mesh)?);
+            let g_off = write_geometry(&mut b, &vb, &layout, mesh)?;
+            write_u32(&mut b.sys, g_off + GEOMETRY_BONES, bones);
+            offsets.push(g_off);
         }
         let m_off = b.alloc_sys(ModelRecord::SIZE);
         let header = &sys[lod.models[0].sys_offset..][..ModelRecord::SIZE];
@@ -744,7 +827,7 @@ pub fn verify(
             "texture key {key:#018x} is not in the texture pool"
         )));
     }
-    let dr = drawable_offset(template.kind)?;
+    let dr = drawable_offset(template.kind, &output.sys)?;
     let drawable = Drawable::parse(&output.sys, output.gfx.len(), dr)?;
     let keys: Vec<Vec<Option<u64>>> = drawable
         .shader_group
@@ -761,8 +844,10 @@ pub fn verify(
     if keys != plan.keys.slots {
         return Err(invalid("texture keys differ from the rebinds"));
     }
-    let distances = |sys: &[u8]| sys[dr + LOD_DISTANCES..][..16].to_vec();
-    if distances(&output.sys) != distances(&template.container.sys) {
+    let distances = |sys: &[u8], dr: usize| sys[dr + LOD_DISTANCES..][..16].to_vec();
+    if distances(&output.sys, dr)
+        != distances(&template.container.sys, template.drawable.sys_offset)
+    {
         return Err(invalid("LOD distances changed"));
     }
     let filled: Vec<usize> = plan.filled.iter().map(|(l, _)| l.level).collect();
@@ -778,7 +863,7 @@ pub fn verify(
         bounds: Aabb::empty(),
     };
     let mut written = Vec::with_capacity(plan.filled.len());
-    for (lod, &(_, meshes)) in drawable.lods.iter().zip(&plan.filled) {
+    for (lod, &(template_lod, meshes)) in drawable.lods.iter().zip(&plan.filled) {
         let [model] = lod.models.as_slice() else {
             return Err(invalid("expected one model per LOD"));
         };
@@ -789,14 +874,31 @@ pub fn verify(
             level: lod.level,
             ..LodCounts::default()
         };
-        for (geometry, mesh) in model.geometries.iter().zip(meshes) {
+        let conformed = meshes
+            .iter()
+            .map(|m| plan.conform(m))
+            .collect::<Result<Vec<_>, _>>()?;
+        let bones = u32::from(template_lod.models[0].bone_count);
+        for ((geometry, mesh), want) in model.geometries.iter().zip(meshes).zip(&conformed) {
             if geometry.shader_index != mesh.shader_index {
                 return Err(invalid("geometry on the wrong template shader"));
             }
             if geometry.layout.present() != plan.streams[&mesh.shader_index].1 {
                 return Err(invalid("vertex streams differ from the template's"));
             }
+            if read_u32(&output.sys, geometry.sys_offset + GEOMETRY_BONES) != bones {
+                return Err(invalid(
+                    "geometry does not repeat its template model's bone count",
+                ));
+            }
             let vertices = geometry.decode_vertices(&output.gfx)?;
+            if (&vertices.blend_weights, &vertices.blend_indices)
+                != (&want.vertices.blend_weights, &want.vertices.blend_indices)
+            {
+                return Err(invalid(
+                    "vertices do not follow the template's bone with full weight",
+                ));
+            }
             if geometry.decode_indices(&output.gfx)?.triangles != mesh.triangles {
                 return Err(invalid("triangles changed"));
             }
@@ -813,10 +915,6 @@ pub fn verify(
             counts.triangles += mesh.triangles.len();
         }
         check.lods.push(counts);
-        let conformed = meshes
-            .iter()
-            .map(|m| plan.conform(m))
-            .collect::<Result<Vec<_>, _>>()?;
         let aabbs = mesh_bounds(&conformed);
         written.push((conformed, aabbs));
     }
@@ -838,14 +936,28 @@ pub fn verify(
             "texture streaming table does not describe the new geometry",
         ));
     }
-    check_kept(
-        template,
-        output,
-        &blocks(output, &drawable)?,
-        dr,
-        &plan.keys.changed,
-    )?;
+    let output_graph = blocks(output, &drawable)?;
+    check_page_map(output, &output_graph)?;
+    check_kept(template, output, &output_graph, dr, &plan.keys.changed)?;
     Ok(check)
+}
+
+/// The page map at root +0x08, if the output has one, counts the output's segment chunks and
+/// has room for the address the loader writes for each.
+fn check_page_map(output: &Rsc8Container, graph: &BlockGraph) -> Result<(), ModelError> {
+    let Some((at, sys_chunks, gfx_chunks)) = read_page_map_counts(&output.sys) else {
+        return Ok(());
+    };
+    let header = &output.header;
+    if (sys_chunks, gfx_chunks) != (header.sys_chunk_count(), header.gfx_chunk_count()) {
+        return Err(invalid("the page map does not count the output's chunks"));
+    }
+    let block = &graph.blocks[block_holding(graph, at)?];
+    let room = block.original_offset + block.data.len() - at;
+    if room < PAGE_MAP_HEADER + 8 * usize::from(sys_chunks + gfx_chunks) {
+        return Err(invalid("the page map has no room for the output's chunks"));
+    }
+    Ok(())
 }
 
 /// Every block outside the drawable's geometry, compared with the template's in block order;
@@ -876,6 +988,7 @@ fn check_kept(
     let (template_order, output_order) = (order(&template_ids), order(&output_ids));
     let ranges = GfxRanges::new(template_graph, template.container.gfx.len());
     let dr_block = block_at(template_graph, template.drawable.sys_offset)?;
+    let page_map = read_page_map_counts(&template.container.sys).map(|(at, _, _)| at);
     for (&x, &y) in template_ids.iter().zip(&output_ids) {
         let (old, new) = (&template_graph.blocks[x], &output_graph.blocks[y]);
         let len = old.data.len();
@@ -894,6 +1007,10 @@ fn check_kept(
         }
         for fix in &old.fixups {
             mark(fix.field_offset(), fix.field_offset() + 8);
+        }
+        // The page map's chunk counts follow the segments; they are checked with the page map.
+        if let Some(at) = page_map.and_then(|p| p.checked_sub(start)) {
+            mark(at + PAGE_MAP_COUNTS, at + PAGE_MAP_COUNTS + 2);
         }
         if x == dr_block {
             let at = template.drawable.sys_offset - old.original_offset;

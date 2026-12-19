@@ -1,3 +1,5 @@
+mod common;
+
 use americasm_assetconv::codec::joaat::joaat_lower;
 use std::{fs, path::Path, process::Command};
 
@@ -2041,4 +2043,102 @@ fn replace_refuses_textures_it_cannot_bind_before_any_output() {
     );
     assert!(!dir.join("out").exists());
     fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The triangle source with high, medium and low detail LODs, all on `emissive`.
+fn emissive_lod_source() -> Vec<u8> {
+    let mut d = lod_source(true);
+    // The medium model's shader map points at a u16 1: `emissive`.
+    sys(&mut d, 1632 + 32, 1608);
+    d
+}
+
+/// The glow template's drawable at three LOD levels as a fragment, its geometry bound with
+/// full weight to bone 3 of five, or with `two_bones` its shader 0 geometry to bone 1.
+fn phone_template(two_bones: bool) -> Vec<u8> {
+    common::skinned_fragment(glow_container(&[0, 1, 2]), 5, |i| {
+        let bone = if two_bones && i == 0 { 1 } else { 3 };
+        ([255, 0, 0, 0], [bone, 0, 0, 0])
+    })
+    .to_rsc8_bytes()
+    .unwrap()
+}
+
+#[test]
+fn replaces_a_skinned_fragments_drawable_bound_to_its_bone() {
+    use americasm_assetconv::{
+        model::drawable::Drawable,
+        rsc::header::Rsc8Container,
+        texture::{TtpfPool, custom_texture_key},
+    };
+    let dir =
+        std::env::temp_dir().join(format!("assetconv-replace-fragment-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("phone.ydr"), resource(165, emissive_lod_source())).unwrap();
+    fs::write(dir.join("yellow.ytd"), texture_dictionary("wall")).unwrap();
+    fs::write(dir.join("prop_phone.zft"), phone_template(false)).unwrap();
+    let result = replace(
+        &dir,
+        "prop_phone.zft\tphone.ydr\tyellow.ytd\temissive=2\n",
+        "out",
+    );
+    let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+    let report = String::from_utf8_lossy(&result.stdout).into_owned();
+    let toml = fs::read_to_string(dir.join("out/resource.toml")).unwrap_or_default();
+    let pool = TtpfPool::open(dir.join("out/stream/bnana_phone.ttpf"));
+    let bytes = fs::read(dir.join("out/stream/prop_phone.zft"));
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(result.status.success(), "{stderr}");
+
+    assert!(
+        toml.contains("assets = [\"stream/prop_phone.zft\", \"stream/bnana_phone.ttpf\"]"),
+        "{toml}"
+    );
+    assert!(
+        report.contains("prop_phone.zft lods=3 lod0_vertices=3 lod0_triangles=1 lod1_vertices=3 lod1_triangles=1 lod2_vertices=3"),
+        "{report}"
+    );
+    let wall = custom_texture_key("bnana_phone", "wall");
+    assert_eq!(pool.unwrap().keys, [wall]);
+    let output = Rsc8Container::from_rsc8_bytes(&bytes.unwrap()).unwrap();
+    let dr = Drawable::parse(
+        &output.sys,
+        output.gfx.len(),
+        common::fragment_drawable(&output),
+    )
+    .unwrap();
+    let lods: Vec<_> = dr.lods.iter().map(|l| (l.level, l.distance)).collect();
+    assert_eq!(lods, [(0, 4.), (1, 8.), (2, 9998.)]);
+    for geometry in dr.lods.iter().flat_map(|l| &l.models[0].geometries) {
+        assert_eq!(geometry.shader_index, 2);
+        let vertices = geometry.decode_vertices(&output.gfx).unwrap();
+        assert_eq!(vertices.blend_weights, vec![[255, 0, 0, 0]; 3]);
+        assert_eq!(vertices.blend_indices, vec![[3, 0, 0, 0]; 3]);
+    }
+    let keys: Vec<u64> = dr
+        .shader_group
+        .unwrap()
+        .shaders
+        .iter()
+        .map(|s| s.textures[0].as_ref().unwrap().asset_key)
+        .collect();
+    assert_eq!(keys, [0x11, 0x22, wall]);
+}
+
+#[test]
+fn replace_refuses_a_fragment_skinned_to_two_bones_before_any_output() {
+    let dir = std::env::temp_dir().join(format!("assetconv-two-bones-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("phone.ydr"), resource(165, emissive_lod_source())).unwrap();
+    fs::write(dir.join("prop_phone.zft"), phone_template(true)).unwrap();
+    let result = replace(&dir, "prop_phone.zft\tphone.ydr\t-\temissive=2\n", "out");
+    let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+    let exists = dir.join("out").exists();
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(!result.status.success());
+    assert!(
+        stderr.contains("the template's geometry uses more than one bone (1, 3)"),
+        "{stderr}"
+    );
+    assert!(!exists);
 }
