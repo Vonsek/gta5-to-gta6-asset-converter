@@ -15,6 +15,25 @@ pub struct VertexLayout {
 
 impl VertexLayout {
     pub const SIZE: usize = 320;
+    /// Slot of the normal, packed with the tangent in format [`Self::NORMAL_TANGENT`].
+    pub const NORMAL: usize = 4;
+    /// Format of a normal slot packed with its tangent.
+    pub const NORMAL_TANGENT: u8 = 41;
+    /// Slot of the second tangent, a packed bitangent.
+    pub const SECOND_TANGENT: usize = 9;
+    pub const BLEND_WEIGHTS: usize = 16;
+    pub const BLEND_INDICES: usize = 20;
+    /// First of the three colour slots.
+    pub const COLORS: usize = 24;
+    /// First of the four UV slots.
+    pub const UVS: usize = 28;
+    /// An 8-byte stream whose meaning is unknown.
+    pub const SLOT33: usize = 33;
+
+    /// Which slots carry a stream.
+    pub fn present(&self) -> [bool; 52] {
+        self.sizes.map(|s| s != 0)
+    }
 
     pub fn parse(data: &[u8]) -> Result<Self, ModelError> {
         if data.len() < Self::SIZE {
@@ -236,7 +255,7 @@ fn normalize3(v: [f32; 3]) -> [f32; 3] {
 }
 
 #[inline]
-fn ortho_basis(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+pub(crate) fn ortho_basis(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     let s = if n[2] >= 0.0 { 1.0f32 } else { -1.0f32 };
     let denom = s + n[2];
     let k = if denom.abs() > 1e-12 {

@@ -124,9 +124,18 @@ fn main() -> Result<()> {
         println!("{report}");
         return Ok(());
     }
+    if args.len() == 4 && args[0].as_os_str() == "replace" {
+        let name = args[1]
+            .to_str()
+            .ok_or_else(|| Error::other("invalid resource name"))?;
+        let report = americasm_assetconv::building::replace(name, &args[2], &args[3])
+            .map_err(|e| Error::other(e.to_string()))?;
+        println!("{report}");
+        return Ok(());
+    }
     if args.len() < 3 || args[0].as_os_str() != "inventory" {
         return Err(Error::other(
-            "usage: americasm-assetconv repack-scene NAME SCENE.tsv NEW_DIRECTORY|--check [--max-bytes N]\n       americasm-assetconv repack-pools NAME SELECTION.tsv NEW_DIRECTORY|--check [--max-bytes N]\n       americasm-assetconv bounds MANIFEST.tsv NEW_DIRECTORY [--group]\n       americasm-assetconv pack NAME MANIFEST.tsv NEW_DIRECTORY [--repair-uv] [--stream-materials | --shared-materials KEYS.tsv] [--merge-static] [--distant-textures] [--lights LIGHTS.tsv]\n       americasm-assetconv inventory INPUT OUTPUT [NAME_LIST ...]\n       americasm-assetconv building NAME INPUT.ydr INPUT.ytd NEW_DIRECTORY [PARENT.ytd ...]\n       americasm-assetconv bundle NAME INPUT.ydr INPUT.ytd NEW_RESOURCE_DIRECTORY [COLLISION.ybn]",
+            "usage: americasm-assetconv repack-scene NAME SCENE.tsv NEW_DIRECTORY|--check [--max-bytes N]\n       americasm-assetconv repack-pools NAME SELECTION.tsv NEW_DIRECTORY|--check [--max-bytes N]\n       americasm-assetconv bounds MANIFEST.tsv NEW_DIRECTORY [--group]\n       americasm-assetconv pack NAME MANIFEST.tsv NEW_DIRECTORY [--repair-uv] [--stream-materials | --shared-materials KEYS.tsv] [--merge-static] [--distant-textures] [--lights LIGHTS.tsv]\n       americasm-assetconv inventory INPUT OUTPUT [NAME_LIST ...]\n       americasm-assetconv building NAME INPUT.ydr INPUT.ytd NEW_DIRECTORY [PARENT.ytd ...]\n       americasm-assetconv bundle NAME INPUT.ydr INPUT.ytd NEW_RESOURCE_DIRECTORY [COLLISION.ybn]\n       americasm-assetconv replace NAME MANIFEST.tsv NEW_RESOURCE_DIRECTORY",
         ));
     }
     americasm_assetconv::inventory::inventory(&args[1], &args[2], &args[3..])
