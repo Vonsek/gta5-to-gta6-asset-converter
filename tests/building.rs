@@ -1945,3 +1945,100 @@ fn replace_refuses_bad_rows_before_any_output() {
     }
     fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A texture dictionary (YTD) holding one texture named `name`.
+fn texture_dictionary(name: &str) -> Vec<u8> {
+    let mut tex = vec![0; 4096];
+    dictionary(&mut tex, 0, name);
+    resource(13, tex)
+}
+
+#[test]
+fn replace_binds_mapped_shaders_to_the_source_textures_in_one_pool() {
+    use americasm_assetconv::{
+        model::drawable::Drawable,
+        rsc::header::Rsc8Container,
+        texture::{TtpfPool, custom_texture_key},
+    };
+    let dir = std::env::temp_dir().join(format!("assetconv-rebind-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("screen.ydr"), resource(165, lod_source(false))).unwrap();
+    fs::write(dir.join("yellow.ytd"), texture_dictionary("wall")).unwrap();
+    for template in ["glow.zdr", "glow_play.zdr"] {
+        fs::write(dir.join(template), glow_template(&[0, 1, 2])).unwrap();
+    }
+    let row = |template: &str| format!("{template}\tscreen.ydr\tyellow.ytd\temissive=2\n");
+    let result = replace(&dir, &(row("glow.zdr") + &row("glow_play.zdr")), "out");
+    let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
+    let toml = fs::read_to_string(dir.join("out/resource.toml")).unwrap_or_default();
+    let pool = TtpfPool::open(dir.join("out/stream/bnana_phone.ttpf"));
+    let outputs: Vec<_> = ["glow.zdr", "glow_play.zdr"]
+        .map(|t| fs::read(dir.join("out/stream").join(t)))
+        .into_iter()
+        .collect();
+    fs::remove_dir_all(&dir).unwrap();
+    assert!(result.status.success(), "{stderr}");
+
+    assert!(
+        toml.contains(
+            "assets = [\"stream/glow.zdr\", \"stream/glow_play.zdr\", \"stream/bnana_phone.ttpf\"]"
+        ),
+        "{toml}"
+    );
+    let wall = custom_texture_key("bnana_phone", "wall");
+    assert_eq!(pool.unwrap().keys, [wall]);
+    for bytes in outputs {
+        let output = Rsc8Container::from_rsc8_bytes(&bytes.unwrap()).unwrap();
+        let dr = Drawable::parse(&output.sys, output.gfx.len(), 0).unwrap();
+        let keys: Vec<u64> = dr
+            .shader_group
+            .unwrap()
+            .shaders
+            .iter()
+            .map(|s| s.textures[0].as_ref().unwrap().asset_key)
+            .collect();
+        assert_eq!(keys, [0x11, 0x22, wall]);
+    }
+}
+
+#[test]
+fn replace_refuses_textures_it_cannot_bind_before_any_output() {
+    let dir = std::env::temp_dir().join(format!("assetconv-refuse-tex-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("screen.ydr"), resource(165, lod_source(true))).unwrap();
+    fs::write(dir.join("yellow.ytd"), texture_dictionary("wall")).unwrap();
+    fs::write(dir.join("glow.zdr"), glow_template(&[0, 1, 2])).unwrap();
+    for (mapping, reason) in [
+        // `spec` samples `roof`, which only the YDR embeds.
+        ("spec=0,emissive=2", "missing texture(s): roof"),
+        (
+            "spec=2,emissive=2",
+            "template shader 2 would get two diffuse textures",
+        ),
+    ] {
+        let manifest = format!("glow.zdr\tscreen.ydr\tyellow.ytd\t{mapping}\n");
+        let result = replace(&dir, &manifest, "out");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!result.status.success(), "accepted {manifest:?}");
+        assert!(stderr.contains(reason), "{manifest:?}: {stderr}");
+        assert!(!dir.join("out").exists(), "{manifest:?}");
+    }
+
+    // Another image named `wall`: its first pixel byte, after the RSC7 header and the stored
+    // deflate block header, differs.
+    let mut black = texture_dictionary("wall");
+    black[16 + 5 + 4096] ^= 0xff;
+    fs::write(dir.join("black.ytd"), black).unwrap();
+    fs::write(dir.join("emissive.ydr"), resource(165, lod_source(false))).unwrap();
+    fs::write(dir.join("glow_play.zdr"), glow_template(&[0, 1, 2])).unwrap();
+    let manifest = "glow.zdr\temissive.ydr\tyellow.ytd\temissive=2\n\
+                    glow_play.zdr\temissive.ydr\tblack.ytd\temissive=2\n";
+    let result = replace(&dir, manifest, "out");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        stderr.contains("line 2: texture wall differs from the one an earlier row binds"),
+        "{stderr}"
+    );
+    assert!(!dir.join("out").exists());
+    fs::remove_dir_all(&dir).unwrap();
+}

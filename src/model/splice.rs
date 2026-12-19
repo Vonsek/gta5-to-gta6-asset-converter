@@ -18,6 +18,7 @@ use crate::model::geometry::{
     DecodedVertices, VertexLayout, compute_pos_quantisation, encode_packed_normal,
     encode_soa_vertices, ortho_basis,
 };
+use crate::model::material::{NO_TEXTURE_KEY, PARAM_HASH_PROP_DIFFUSE};
 use crate::model::streaming::{
     STREAMING_FIELD, STREAMING_FLAGS, expected_streaming, read_streaming, write_streaming,
 };
@@ -36,6 +37,9 @@ const LOD_DISTANCES: usize = 0x70;
 const MODEL_LINKS: [usize; 3] = [0x08, 0x18, 0x20];
 /// Drawable fields recomputed from the new geometry: centre, radius, minimum and maximum.
 const DRAWABLE_BOUNDS: [(usize, usize); 2] = [(0x20, 0x3C), (0x40, 0x4C)];
+
+/// Texture descriptor field holding its 64-bit key.
+const TEXTURE_KEY: usize = 0x08;
 
 const MAX_POSITION_ERROR: f32 = 0.001;
 const MAX_UV_ERROR: f32 = 0.0001;
@@ -96,6 +100,82 @@ impl Streams {
     }
 }
 
+/// Texture rebinds: per template shader, the key its diffuse slot (DiffuseTex) gets. Its other
+/// texture slots get the no-texture key. Shaders not named keep their textures.
+pub type TextureRebinds = BTreeMap<u16, u64>;
+
+/// The texture keys a replacement leaves in the template's shaders.
+struct Keys {
+    /// Per template shader, per texture slot: its key, or `None` for a slot without one.
+    slots: Vec<Vec<Option<u64>>>,
+    /// Per template texture descriptor (system offset) whose key changes: its new key.
+    changed: BTreeMap<usize, u64>,
+}
+
+impl Keys {
+    fn new(template: &Template, rebinds: &TextureRebinds) -> Result<Self, ModelError> {
+        let shaders = template
+            .drawable
+            .shader_group
+            .as_ref()
+            .map_or(&[][..], |g| g.shaders.as_slice());
+        if let Some(index) = rebinds.keys().find(|&&i| usize::from(i) >= shaders.len()) {
+            return Err(invalid(format!(
+                "template shader {index} does not exist (the template has {})",
+                shaders.len()
+            )));
+        }
+        let mut slots = Vec::with_capacity(shaders.len());
+        let mut descriptors: BTreeMap<usize, (u64, u64)> = BTreeMap::new();
+        for (index, shader) in (0u16..).zip(shaders) {
+            let diffuse = match rebinds.get(&index) {
+                None => None,
+                Some(&key) => {
+                    let slot = shader
+                        .params
+                        .iter()
+                        .find(|p| p.name_hash == PARAM_HASH_PROP_DIFFUSE && p.is_texture_slot())
+                        .map(|p| p.texture_slot_index())
+                        .filter(|&s| matches!(shader.textures.get(s), Some(Some(_))))
+                        .ok_or_else(|| {
+                            invalid(format!("template shader {index} has no DiffuseTex key"))
+                        })?;
+                    Some((slot, key))
+                }
+            };
+            let mut keys = Vec::with_capacity(shader.textures.len());
+            for (slot, texture) in shader.textures.iter().enumerate() {
+                let Some(texture) = texture else {
+                    keys.push(None);
+                    continue;
+                };
+                let key = match diffuse {
+                    None => texture.asset_key,
+                    Some((s, key)) if s == slot => key,
+                    Some(_) => NO_TEXTURE_KEY,
+                };
+                let entry = descriptors
+                    .entry(texture.desc_offset)
+                    .or_insert((texture.asset_key, key));
+                if entry.1 != key {
+                    return Err(invalid(format!(
+                        "template shader {index} shares a texture key with a slot that needs \
+                         another key"
+                    )));
+                }
+                keys.push(Some(key));
+            }
+            slots.push(keys);
+        }
+        let changed = descriptors
+            .into_iter()
+            .filter(|(_, (old, new))| old != new)
+            .map(|(desc, (_, new))| (desc, new))
+            .collect();
+        Ok(Self { slots, changed })
+    }
+}
+
 /// What a replacement writes, checked against the template before any output.
 struct Plan<'a> {
     /// Each template LOD list a source LOD fills, with that LOD's meshes, in level order.
@@ -103,11 +183,16 @@ struct Plan<'a> {
     /// Per template shader: the streams its new geometry carries, and the stream slots of the
     /// template geometry they come from.
     streams: BTreeMap<u16, (Streams, [bool; 52])>,
+    keys: Keys,
 }
 
 impl<'a> Plan<'a> {
     /// `lods` holds the source's LOD lists by level; an empty list is a level the source lacks.
-    fn new(template: &'a Template, lods: &'a [Vec<DrawableMeshInput>]) -> Result<Self, ModelError> {
+    fn new(
+        template: &'a Template,
+        lods: &'a [Vec<DrawableMeshInput>],
+        rebinds: &TextureRebinds,
+    ) -> Result<Self, ModelError> {
         if lods.iter().all(Vec::is_empty) {
             return Err(invalid("the source has no geometry"));
         }
@@ -164,7 +249,11 @@ impl<'a> Plan<'a> {
             let slots = geometry.layout.present();
             streams.insert(index, (Streams::of(geometry, gfx)?, slots));
         }
-        Ok(Self { filled, streams })
+        Ok(Self {
+            filled,
+            streams,
+            keys: Keys::new(template, rebinds)?,
+        })
     }
 
     /// `mesh` with the streams of its template shader.
@@ -309,6 +398,15 @@ fn conform(mesh: &DrawableMeshInput, streams: &Streams) -> Result<DrawableMeshIn
         triangles: mesh.triangles.clone(),
         shader_index: mesh.shader_index,
     })
+}
+
+/// The block whose bytes hold `offset`.
+fn block_holding(graph: &BlockGraph, offset: usize) -> Result<usize, ModelError> {
+    graph
+        .blocks
+        .iter()
+        .position(|b| (b.original_offset..b.original_offset + b.data.len()).contains(&offset))
+        .ok_or_else(|| invalid(format!("no block holds {offset:#x}")))
 }
 
 fn block_at(graph: &BlockGraph, offset: usize) -> Result<usize, ModelError> {
@@ -470,11 +568,13 @@ fn mesh_bounds(meshes: &[DrawableMeshInput]) -> Vec<Aabb> {
 
 /// Replace `template`'s drawable geometry with `lods`, the source's LOD lists by level, where an
 /// empty list is a level the source lacks. Each mesh's shader index names a template shader.
+/// `rebinds` rebinds the textures of the template shaders it names in place.
 pub fn splice(
     template: &Template,
     lods: &[Vec<DrawableMeshInput>],
+    rebinds: &TextureRebinds,
 ) -> Result<Rsc8Container, ModelError> {
-    let plan = Plan::new(template, lods)?;
+    let plan = Plan::new(template, lods, rebinds)?;
     let graph = &template.graph;
     let sys = &template.container.sys;
     let dr = template.drawable.sys_offset;
@@ -536,6 +636,11 @@ pub fn splice(
     }
     let dr_block = block_at(graph, dr)?;
     let dr_new = sys_at[&dr_block] + dr - graph.blocks[dr_block].original_offset;
+    for (&desc, &key) in &plan.keys.changed {
+        let id = block_holding(graph, desc)?;
+        let at = lookup(&sys_at, id)? + desc - graph.blocks[id].original_offset;
+        write_u64(&mut b.sys, at + TEXTURE_KEY, key);
+    }
 
     let mut total = Aabb::empty();
     let mut written = Vec::with_capacity(plan.filled.len());
@@ -620,19 +725,42 @@ fn max_error<const N: usize>(a: &[[f32; N]], b: &[[f32; N]]) -> Result<f32, Mode
 /// Check `output` is `template` with its drawable geometry replaced by `lods`: per LOD the
 /// source geometry within 1 mm and 0.0001 UV on its shader with the stream slots of the
 /// template's geometry on that shader, the template's LOD distances, bounds and the whole
-/// streaming table from the new geometry, and every block outside the geometry identical to
-/// the template's but for its relinked pointers.
+/// streaming table from the new geometry, every texture key as `rebinds` leaves it with each
+/// rebound key in `pool`, and every block outside the geometry identical to the template's but
+/// for its relinked pointers and rebound keys.
 pub fn verify(
     template: &Template,
     output: &Rsc8Container,
     lods: &[Vec<DrawableMeshInput>],
+    rebinds: &TextureRebinds,
+    pool: &BTreeSet<u64>,
 ) -> Result<SpliceCheck, ModelError> {
-    let plan = Plan::new(template, lods)?;
+    let plan = Plan::new(template, lods, rebinds)?;
     if output.header.version != template.container.header.version {
         return Err(invalid("resource version changed"));
     }
+    if let Some(key) = rebinds.values().find(|k| !pool.contains(k)) {
+        return Err(invalid(format!(
+            "texture key {key:#018x} is not in the texture pool"
+        )));
+    }
     let dr = drawable_offset(template.kind)?;
     let drawable = Drawable::parse(&output.sys, output.gfx.len(), dr)?;
+    let keys: Vec<Vec<Option<u64>>> = drawable
+        .shader_group
+        .as_ref()
+        .map_or(&[][..], |g| g.shaders.as_slice())
+        .iter()
+        .map(|s| {
+            s.textures
+                .iter()
+                .map(|t| t.as_ref().map(|t| t.asset_key))
+                .collect()
+        })
+        .collect();
+    if keys != plan.keys.slots {
+        return Err(invalid("texture keys differ from the rebinds"));
+    }
     let distances = |sys: &[u8]| sys[dr + LOD_DISTANCES..][..16].to_vec();
     if distances(&output.sys) != distances(&template.container.sys) {
         return Err(invalid("LOD distances changed"));
@@ -710,16 +838,24 @@ pub fn verify(
             "texture streaming table does not describe the new geometry",
         ));
     }
-    check_kept(template, output, &blocks(output, &drawable)?, dr)?;
+    check_kept(
+        template,
+        output,
+        &blocks(output, &drawable)?,
+        dr,
+        &plan.keys.changed,
+    )?;
     Ok(check)
 }
 
-/// Every block outside the drawable's geometry, compared with the template's in block order.
+/// Every block outside the drawable's geometry, compared with the template's in block order;
+/// the keys of the `rebound` texture descriptors are checked with the shaders.
 fn check_kept(
     template: &Template,
     output: &Rsc8Container,
     output_graph: &BlockGraph,
     dr: usize,
+    rebound: &BTreeMap<usize, u64>,
 ) -> Result<(), ModelError> {
     let template_graph = &template.graph;
     let template_cut = geometry_link(template_graph, template.drawable.sys_offset)?;
@@ -752,6 +888,10 @@ fn check_kept(
                 *s = true;
             }
         };
+        let start = old.original_offset;
+        for desc in rebound.range(start..start + len).map(|(&d, _)| d - start) {
+            mark(desc + TEXTURE_KEY, desc + TEXTURE_KEY + 8);
+        }
         for fix in &old.fixups {
             mark(fix.field_offset(), fix.field_offset() + 8);
         }
