@@ -1,4 +1,6 @@
 //! Splicing source geometry into stock templates, through the library seam.
+mod common;
+
 use americasm_assetconv::model::{
     drawable::{Drawable, DrawableMeshInput, write_standalone_drawable},
     geometry::{DecodedVertices, compute_pos_quantisation},
@@ -447,4 +449,119 @@ fn refuses_rebinds_the_template_shaders_cannot_hold() {
     let shared = Rsc8Container::from_segments(ResourceKind::Drawable.version(), sys, gfx).unwrap();
     let error = refusal(shared, &BTreeMap::from([(1, 1)]));
     assert!(error.contains("shares a texture key"), "{error}");
+}
+
+/// The writer's drawable with three LODs at 4, 8 and 9998 m, as a fragment whose geometries
+/// are bound with full weight to bone 3 of a skeleton of five bones.
+fn skinned_fragment_template() -> Rsc8Container {
+    common::skinned_fragment(three_lod_template(), 5, |_| ([255, 0, 0, 0], [3, 0, 0, 0]))
+}
+
+fn fragment_template(container: Rsc8Container) -> Template {
+    let bytes = container.to_rsc8_bytes_uncompressed().unwrap();
+    Template::read(&bytes, ResourceKind::Fragment).unwrap()
+}
+
+#[test]
+fn splices_source_lods_into_a_skinned_fragment_and_binds_every_vertex_to_its_bone() {
+    let template = fragment_template(skinned_fragment_template());
+    let lods = vec![
+        vec![quad(0., 0), quad(1., 2)],
+        vec![quad(0., 1)],
+        vec![quad(2., 2)],
+    ];
+    let output = splice(&template, &lods, &NO_REBINDS).unwrap();
+    let check = verify(&template, &output, &lods, &NO_REBINDS, &NO_POOL).unwrap();
+    assert_eq!(check.lods.len(), 3);
+
+    let dr = Drawable::parse(
+        &output.sys,
+        output.gfx.len(),
+        common::fragment_drawable(&output),
+    )
+    .unwrap();
+    let levels: Vec<_> = dr.lods.iter().map(|l| (l.level, l.distance)).collect();
+    assert_eq!(levels, [(0, 4.), (1, 8.), (2, 9998.)]);
+    assert_eq!(dr.skeleton.unwrap().bones.len(), 5);
+    for geometry in dr.lods.iter().flat_map(|l| &l.models[0].geometries) {
+        let vertices = geometry.decode_vertices(&output.gfx).unwrap();
+        assert_eq!(vertices.blend_weights, vec![[255, 0, 0, 0]; 4]);
+        assert_eq!(vertices.blend_indices, vec![[3, 0, 0, 0]; 4]);
+        let bones = americasm_assetconv::rsc::read_u32(&output.sys, geometry.sys_offset + 0x2C);
+        assert_eq!(bones, 5);
+    }
+}
+
+#[test]
+fn verifier_refuses_vertices_off_the_templates_bone_and_a_lost_bone_count() {
+    use americasm_assetconv::rsc::write_u32;
+    let template = fragment_template(skinned_fragment_template());
+    let lods = vec![vec![quad(0., 1)]];
+    let output = splice(&template, &lods, &NO_REBINDS).unwrap();
+    let dr = Drawable::parse(
+        &output.sys,
+        output.gfx.len(),
+        common::fragment_drawable(&output),
+    )
+    .unwrap();
+    let geometry = &dr.lods[0].models[0].geometries[0];
+
+    let mut moved = output.clone();
+    let bones = geometry.vb_gfx_offset + geometry.layout.offsets[20] as usize;
+    assert_eq!(moved.gfx[bones + 4], 3);
+    moved.gfx[bones + 4] = 1;
+    let error = verify(&template, &moved, &lods, &NO_REBINDS, &NO_POOL)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("bone"), "{error}");
+
+    let mut lost = output.clone();
+    write_u32(&mut lost.sys, geometry.sys_offset + 0x2C, 0);
+    let error = verify(&template, &lost, &lods, &NO_REBINDS, &NO_POOL)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("bone count"), "{error}");
+}
+
+#[test]
+fn refuses_a_skinned_template_that_does_not_follow_one_bone_with_full_weight() {
+    let lods = vec![vec![quad(0., 1)]];
+    let refusal = |skin: &dyn Fn(usize) -> ([u8; 4], [u8; 4])| {
+        let container = common::skinned_fragment(three_lod_template(), 5, skin);
+        splice(&fragment_template(container), &lods, &NO_REBINDS)
+            .unwrap_err()
+            .to_string()
+    };
+    // Shader 0's geometry follows bone 1, the others bone 3.
+    let error = refusal(&|i| ([255, 0, 0, 0], [if i == 0 { 1 } else { 3 }, 0, 0, 0]));
+    assert!(error.contains("more than one bone (1, 3)"), "{error}");
+    let error = refusal(&|_| ([128, 127, 0, 0], [3, 3, 0, 0]));
+    assert!(error.contains("one bone with full weight"), "{error}");
+}
+
+#[test]
+fn the_page_map_counts_the_chunks_of_the_spliced_segments() {
+    use americasm_assetconv::rsc::header::read_page_map_counts;
+    // 64 KiB of graphics bytes no pointer reaches: the template's graphics take two chunks.
+    let padded = skinned_fragment_template();
+    let mut gfx = padded.gfx.clone();
+    gfx.resize(gfx.len() + 0x10000, 0);
+    let padded =
+        Rsc8Container::from_segments(ResourceKind::Fragment.version(), padded.sys, gfx).unwrap();
+    assert_eq!(read_page_map_counts(&padded.sys).unwrap().2, 2);
+
+    let template = fragment_template(padded);
+    let lods = vec![vec![quad(0., 1)]];
+    let output = splice(&template, &lods, &NO_REBINDS).unwrap();
+    verify(&template, &output, &lods, &NO_REBINDS, &NO_POOL).unwrap();
+    let (_, sys_chunks, gfx_chunks) = read_page_map_counts(&output.sys).unwrap();
+    assert_eq!((sys_chunks, gfx_chunks), (1, 1));
+
+    let mut miscounted = output.clone();
+    let page_map = read_page_map_counts(&output.sys).unwrap().0;
+    miscounted.sys[page_map + 9] = 2;
+    let error = verify(&template, &miscounted, &lods, &NO_REBINDS, &NO_POOL)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("page map"), "{error}");
 }
