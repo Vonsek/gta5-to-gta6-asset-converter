@@ -11,7 +11,7 @@
 //! verified again after reading it back.
 use super::legacy::{SourceLods, load_images, read_lods};
 use super::resource_folder::{entries, read_manifest, reserved, resource_toml};
-use super::{Result, YDR_VERSION, load, pool, read_input, valid_name, verify_pool};
+use super::{Result, YDR_VERSION, YTD_VERSION, load, pool, read_input, valid_name, verify_pool};
 use crate::codec::joaat::joaat_lower;
 use crate::model::{
     drawable::DrawableMeshInput,
@@ -197,9 +197,6 @@ fn map_shaders(row: &Row, source: SourceLods) -> Result<Mapped> {
     Ok(Mapped { lods, diffuse })
 }
 
-/// The RSC7 version of a GTA 5 texture dictionary (YTD).
-const YTD_VERSION: u32 = 13;
-
 /// The rebinds that bind each template shader in `diffuse` to its source diffuse texture from
 /// the YTD at `path`, and those textures, keyed from the resource `name` and their names.
 fn bind_textures(
@@ -326,8 +323,8 @@ impl Pool {
     /// texture of the same name only if it is the same image.
     fn new(name: &str, rows: &[Row], replaced: &[Replaced]) -> Result<Option<Self>> {
         let mut textures: BTreeMap<String, TextureInput> = BTreeMap::new();
-        for (row, r) in rows.iter().zip(replaced) {
-            for (texture, input) in &r.textures {
+        for (row, built) in rows.iter().zip(replaced) {
+            for (texture, input) in &built.textures {
                 match textures.get(texture) {
                     None => {
                         textures.insert(texture.clone(), input.clone());
@@ -355,7 +352,7 @@ impl Pool {
         }))
     }
 
-    /// Check the pool read back from disk and return its keys.
+    /// Check pool `bytes`, as built or as read back from disk, and return its keys.
     fn verify(&self, bytes: Vec<u8>) -> Result<BTreeSet<u64>> {
         if bytes != self.bytes {
             return Err(format!("{} readback differs from the verified pool", self.file).into());
@@ -422,6 +419,16 @@ pub fn replace(name: &str, manifest: &Path, out: &Path) -> Result<String> {
         .map(|row| build(name, row).map_err(|e| format!("line {}: {e}", row.line).into()))
         .collect::<Result<Vec<_>>>()?;
     let pool = Pool::new(name, &rows, &replaced)?;
+    // Every row's rebound keys against the pool as built, before any output.
+    let keys = match &pool {
+        None => BTreeSet::new(),
+        Some(pool) => pool.verify(pool.bytes.clone())?,
+    };
+    for (row, built) in rows.iter().zip(&replaced) {
+        built
+            .verify(&built.bytes, &keys)
+            .map_err(|e| format!("line {}: {e}", row.line))?;
+    }
     let assets: Vec<String> = replaced
         .iter()
         .map(|r| &r.output)
@@ -445,10 +452,6 @@ pub fn replace(name: &str, manifest: &Path, out: &Path) -> Result<String> {
         return Err(e);
     }
     let mut report: Vec<String> = replaced.iter().map(Replaced::report).collect();
-    report.push(format!(
-        "resource={name} stream_assets={} textures={}",
-        assets.len(),
-        pool.map_or(0, |p| p.textures.len())
-    ));
+    report.push(format!("resource={name} stream_assets={}", assets.len()));
     Ok(report.join("\n"))
 }
