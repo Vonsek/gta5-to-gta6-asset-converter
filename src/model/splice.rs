@@ -75,8 +75,9 @@ struct Streams {
     /// Colour sets 1 and 2, each filled with the template geometry's most common value.
     colors: [Option<[u8; 4]>; 2],
     slot33: bool,
-    /// Four blend weights and four bone numbers per vertex.
-    skinned: bool,
+    /// For a skinned template geometry: the bone number every new vertex follows with full
+    /// weight, in four blend weights and four bone numbers per vertex.
+    bone: Option<u8>,
 }
 
 fn most_common(values: &[[u8; 4]]) -> [u8; 4] {
@@ -91,25 +92,14 @@ fn most_common(values: &[[u8; 4]]) -> [u8; 4] {
 }
 
 impl Streams {
-    fn of(geometry: &GeometryRecord, gfx: &[u8]) -> Result<Self, ModelError> {
+    /// The streams of a template `geometry`, skinned to the template's `bone` if it is skinned.
+    fn of(geometry: &GeometryRecord, gfx: &[u8], bone: Option<u8>) -> Result<Self, ModelError> {
         type L = VertexLayout;
         let l = &geometry.layout;
-        let skin = [
-            L::BLEND_WEIGHTS,
-            L::BLEND_WEIGHTS + 1,
-            L::BLEND_INDICES,
-            L::BLEND_INDICES + 1,
-        ]
-        .map(|slot| (l.sizes[slot], l.formats[slot]));
-        let skinned = match skin {
-            [(0, _), (0, _), (0, _), (0, _)] => false,
-            [(4, WEIGHTS), (0, _), (4, BONES), (0, _)] => true,
-            _ => {
-                return Err(invalid(
-                    "a template geometry is skinned other than with four weights and four bone \
-                     numbers per vertex",
-                ));
-            }
+        let bone = match (is_skinned(l)?, bone) {
+            (false, _) => None,
+            (true, Some(bone)) => Some(bone),
+            (true, None) => return Err(invalid("the template's skinned geometry has no vertices")),
         };
         let v = geometry.decode_vertices(gfx)?;
         let color =
@@ -122,8 +112,29 @@ impl Streams {
             color0: l.sizes[L::COLORS] == 4,
             colors: [color(1), color(2)],
             slot33: l.sizes[L::SLOT33] == 8,
-            skinned,
+            bone,
         })
+    }
+}
+
+/// Whether `layout` is skinned, with four blend weights and four bone numbers per vertex, the
+/// one skin layout a replacement writes.
+fn is_skinned(layout: &VertexLayout) -> Result<bool, ModelError> {
+    type L = VertexLayout;
+    let slots = [
+        L::BLEND_WEIGHTS,
+        L::BLEND_WEIGHTS + 1,
+        L::BLEND_INDICES,
+        L::BLEND_INDICES + 1,
+    ]
+    .map(|slot| (layout.sizes[slot], layout.formats[slot]));
+    match slots {
+        [(0, _), (0, _), (0, _), (0, _)] => Ok(false),
+        [(4, WEIGHTS), (0, _), (4, BONES), (0, _)] => Ok(true),
+        _ => Err(invalid(
+            "a template geometry is skinned other than with four weights and four bone numbers \
+             per vertex",
+        )),
     }
 }
 
@@ -134,10 +145,10 @@ const BONES: u8 = 0x1E;
 
 /// The one bone every vertex of the template's skinned `geometries` follows with full weight,
 /// or `None` when no geometry is skinned.
-fn binding(geometries: &[&GeometryRecord], gfx: &[u8]) -> Result<Option<u8>, ModelError> {
+fn template_bone(geometries: &[&GeometryRecord], gfx: &[u8]) -> Result<Option<u8>, ModelError> {
     let mut bones = BTreeSet::new();
     for geometry in geometries {
-        if !Streams::of(geometry, gfx)?.skinned {
+        if !is_skinned(&geometry.layout)? {
             continue;
         }
         let v = geometry.decode_vertices(gfx)?;
@@ -153,8 +164,8 @@ fn binding(geometries: &[&GeometryRecord], gfx: &[u8]) -> Result<Option<u8>, Mod
             };
         }
     }
-    let mut each = bones.iter();
-    match (each.next(), each.next()) {
+    let mut found = bones.iter();
+    match (found.next(), found.next()) {
         (bone, None) => Ok(bone.copied()),
         _ => {
             let all: Vec<String> = bones.iter().map(u8::to_string).collect();
@@ -249,8 +260,6 @@ struct Plan<'a> {
     /// Per template shader: the streams its new geometry carries, and the stream slots of the
     /// template geometry they come from.
     streams: BTreeMap<u16, (Streams, [bool; 52])>,
-    /// The bone every vertex of the template's skinned geometry follows with full weight.
-    bone: Option<u8>,
     keys: Keys,
 }
 
@@ -285,7 +294,7 @@ impl<'a> Plan<'a> {
             .flat_map(|m| &m.geometries)
             .collect();
         let gfx = &template.container.gfx;
-        let bone = binding(&geometries, gfx)?;
+        let bone = template_bone(&geometries, gfx)?;
         let shaders = template
             .drawable
             .shader_group
@@ -313,19 +322,18 @@ impl<'a> Plan<'a> {
                     ))
                 })?;
             let slots = geometry.layout.present();
-            streams.insert(index, (Streams::of(geometry, gfx)?, slots));
+            streams.insert(index, (Streams::of(geometry, gfx, bone)?, slots));
         }
         Ok(Self {
             filled,
             streams,
-            bone,
             keys: Keys::new(template, rebinds)?,
         })
     }
 
-    /// `mesh` with the streams of its template shader, bound to the template's bone.
+    /// `mesh` with the streams of its template shader.
     fn conform(&self, mesh: &DrawableMeshInput) -> Result<DrawableMeshInput, ModelError> {
-        conform(mesh, &self.streams[&mesh.shader_index].0, self.bone)
+        conform(mesh, &self.streams[&mesh.shader_index].0)
     }
 }
 
@@ -394,12 +402,8 @@ fn derive_tangents(v: &DecodedVertices, triangles: &[[u32; 3]]) -> Vec<[f32; 4]>
 
 /// Give a source mesh exactly the streams of `streams`. Positions, normals, the first UV set
 /// and the first colour set come from the source; further UV sets repeat the first. Skinned
-/// streams bind every vertex with full weight to `bone`.
-fn conform(
-    mesh: &DrawableMeshInput,
-    streams: &Streams,
-    bone: Option<u8>,
-) -> Result<DrawableMeshInput, ModelError> {
+/// streams bind every vertex with full weight to their bone.
+fn conform(mesh: &DrawableMeshInput, streams: &Streams) -> Result<DrawableMeshInput, ModelError> {
     let v = &mesh.vertices;
     let n = v.positions.len();
     if n == 0 || v.normals.len() != n || v.uvs[0].len() != n {
@@ -436,10 +440,9 @@ fn conform(
         (true, true) => v.colors[0].clone(),
         (true, false) => vec![[255; 4]; n],
     };
-    let (blend_weights, blend_indices) = match (streams.skinned, bone) {
-        (false, _) => (Vec::new(), Vec::new()),
-        (true, Some(bone)) => (vec![[255, 0, 0, 0]; n], vec![[bone, 0, 0, 0]; n]),
-        (true, None) => return Err(invalid("the template's skinned geometry has no vertices")),
+    let (blend_weights, blend_indices) = match streams.bone {
+        None => (Vec::new(), Vec::new()),
+        Some(bone) => (vec![[255, 0, 0, 0]; n], vec![[bone, 0, 0, 0]; n]),
     };
     let vertices = DecodedVertices {
         positions: v.positions.clone(),
