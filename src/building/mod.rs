@@ -34,6 +34,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// The RSC7 version of a GTA 5 drawable (YDR).
 const YDR_VERSION: u32 = 165;
+/// The RSC7 version of a GTA 5 texture dictionary (YTD).
+const YTD_VERSION: u32 = 13;
 
 fn load(path: &Path, version: u32) -> Result<crate::rsc7::Resource> {
     Ok(decode(&read_input(path)?, version)?)

@@ -466,7 +466,7 @@ pub(crate) fn write_static_materials(
             .get(si)
             .copied()
             .filter(|&k| k != 0)
-            .unwrap_or(crate::model::material::FALLBACK_PROP_TEXTURE_KEY);
+            .unwrap_or(crate::model::material::NO_TEXTURE_KEY);
         let param_buf = b.alloc_sys(0x28);
         let tex_obj = b.alloc_sys(0x50);
         let desc_block = b.alloc_sys(32); // desc-16 .. desc+16
