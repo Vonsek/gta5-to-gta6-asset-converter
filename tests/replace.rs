@@ -454,7 +454,9 @@ fn refuses_rebinds_the_template_shaders_cannot_hold() {
 /// The writer's drawable with three LODs at 4, 8 and 9998 m, as a fragment whose geometries
 /// are bound with full weight to bone 3 of a skeleton of five bones.
 fn skinned_fragment_template() -> Rsc8Container {
-    common::skinned_fragment(three_lod_template(), 5, |_| ([255, 0, 0, 0], [3, 0, 0, 0]))
+    common::skinned_fragment(three_lod_template(), 5, |_, _| {
+        ([255, 0, 0, 0], [3, 0, 0, 0])
+    })
 }
 
 fn fragment_template(container: Rsc8Container) -> Template {
@@ -525,18 +527,60 @@ fn verifier_refuses_vertices_off_the_templates_bone_and_a_lost_bone_count() {
 
 #[test]
 fn refuses_a_skinned_template_that_does_not_follow_one_bone_with_full_weight() {
-    let lods = vec![vec![quad(0., 1)]];
-    let refusal = |skin: &dyn Fn(usize) -> ([u8; 4], [u8; 4])| {
+    let lods = vec![vec![quad(0., 0), quad(0., 1)]];
+    let refusal = |skin: &dyn Fn(usize, usize) -> ([u8; 4], [u8; 4])| {
         let container = common::skinned_fragment(three_lod_template(), 5, skin);
         splice(&fragment_template(container), &lods, &NO_REBINDS)
             .unwrap_err()
             .to_string()
     };
     // Shader 0's geometry follows bone 1, the others bone 3.
-    let error = refusal(&|i| ([255, 0, 0, 0], [if i == 0 { 1 } else { 3 }, 0, 0, 0]));
+    let error = refusal(&|i, _| ([255, 0, 0, 0], [if i == 0 { 1 } else { 3 }, 0, 0, 0]));
     assert!(error.contains("more than one bone (1, 3)"), "{error}");
-    let error = refusal(&|_| ([128, 127, 0, 0], [3, 3, 0, 0]));
+    let error = refusal(&|_, _| ([128, 127, 0, 0], [3, 3, 0, 0]));
     assert!(error.contains("one bone with full weight"), "{error}");
+}
+
+/// The writer's three LOD template as a fragment shaped like the stock 06a phone: its geometry
+/// follows bone 1 of five, except two vertices of shader 1's geometry, which follow bone 0.
+fn two_bone_fragment_template() -> Template {
+    fragment_template(common::skinned_fragment(three_lod_template(), 5, |i, v| {
+        let bone = if i == 1 && v < 2 { 0 } else { 1 };
+        ([255, 0, 0, 0], [bone, 0, 0, 0])
+    }))
+}
+
+#[test]
+fn a_second_bone_on_an_unmapped_template_shader_does_not_count() {
+    let template = two_bone_fragment_template();
+    let lods = vec![vec![quad(0., 0), quad(1., 2)], vec![quad(0., 2)]];
+    let output = splice(&template, &lods, &NO_REBINDS).unwrap();
+    // The verifier also holds every block outside the drawable's geometry to the template's.
+    verify(&template, &output, &lods, &NO_REBINDS, &NO_POOL).unwrap();
+    let dr = Drawable::parse(
+        &output.sys,
+        output.gfx.len(),
+        common::fragment_drawable(&output),
+    )
+    .unwrap();
+    let geometries: Vec<_> = dr
+        .lods
+        .iter()
+        .flat_map(|l| &l.models[0].geometries)
+        .collect();
+    assert_eq!(geometries.len(), 3);
+    for geometry in geometries {
+        let vertices = geometry.decode_vertices(&output.gfx).unwrap();
+        assert_eq!(vertices.blend_weights, vec![[255, 0, 0, 0]; 4]);
+        assert_eq!(vertices.blend_indices, vec![[1, 0, 0, 0]; 4]);
+    }
+}
+
+#[test]
+fn a_second_bone_on_a_mapped_template_shader_is_refused() {
+    let template = two_bone_fragment_template();
+    let error = refusal(&template, &[vec![quad(0., 0), quad(1., 1)]]);
+    assert!(error.contains("more than one bone (0, 1)"), "{error}");
 }
 
 #[test]

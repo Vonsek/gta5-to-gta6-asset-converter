@@ -2054,10 +2054,11 @@ fn emissive_lod_source() -> Vec<u8> {
 }
 
 /// The glow template's drawable at three LOD levels as a fragment, its geometry bound with
-/// full weight to bone 3 of five, or with `two_bones` its shader 0 geometry to bone 1.
-fn phone_template(two_bones: bool) -> Vec<u8> {
-    common::skinned_fragment(glow_container(&[0, 1, 2]), 5, |i| {
-        let bone = if two_bones && i == 0 { 1 } else { 3 };
+/// full weight to bone 1 of five, or with `second_bone` two vertices of its shader 0 geometry
+/// to bone 0, as in the stock 06a phone.
+fn phone_template(second_bone: bool) -> Vec<u8> {
+    common::skinned_fragment(glow_container(&[0, 1, 2]), 5, |i, v| {
+        let bone = if second_bone && i == 0 && v < 2 { 0 } else { 1 };
         ([255, 0, 0, 0], [bone, 0, 0, 0])
     })
     .to_rsc8_bytes()
@@ -2113,7 +2114,7 @@ fn replaces_a_skinned_fragments_drawable_bound_to_its_bone() {
         assert_eq!(geometry.shader_index, 2);
         let vertices = geometry.decode_vertices(&output.gfx).unwrap();
         assert_eq!(vertices.blend_weights, vec![[255, 0, 0, 0]; 3]);
-        assert_eq!(vertices.blend_indices, vec![[3, 0, 0, 0]; 3]);
+        assert_eq!(vertices.blend_indices, vec![[1, 0, 0, 0]; 3]);
     }
     let keys: Vec<u64> = dr
         .shader_group
@@ -2126,18 +2127,47 @@ fn replaces_a_skinned_fragments_drawable_bound_to_its_bone() {
 }
 
 #[test]
-fn replace_refuses_a_fragment_skinned_to_two_bones_before_any_output() {
+fn replace_takes_the_bone_from_mapped_shaders_and_refuses_two_before_any_output() {
+    use americasm_assetconv::{model::drawable::Drawable, rsc::header::Rsc8Container};
     let dir = std::env::temp_dir().join(format!("assetconv-two-bones-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("phone.ydr"), resource(165, emissive_lod_source())).unwrap();
+    fs::write(dir.join("screen.ydr"), resource(165, lod_source(true))).unwrap();
     fs::write(dir.join("prop_phone.zft"), phone_template(true)).unwrap();
-    let result = replace(&dir, "prop_phone.zft\tphone.ydr\t-\temissive=2\n", "out");
-    let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
-    let exists = dir.join("out").exists();
+    // No mapping names shader 0, so its bone 0 vertices do not count.
+    let accepted = replace(
+        &dir,
+        "prop_phone.zft\tphone.ydr\t-\temissive=2\n",
+        "accepted",
+    );
+    let bytes = fs::read(dir.join("accepted/stream/prop_phone.zft"));
+    let refused = replace(
+        &dir,
+        "prop_phone.zft\tscreen.ydr\t-\tspec=0,emissive=2\n",
+        "refused",
+    );
+    let exists = dir.join("refused").exists();
     fs::remove_dir_all(&dir).unwrap();
-    assert!(!result.status.success());
+
+    let stderr = String::from_utf8_lossy(&accepted.stderr);
+    assert!(accepted.status.success(), "{stderr}");
+    let output = Rsc8Container::from_rsc8_bytes(&bytes.unwrap()).unwrap();
+    let dr = Drawable::parse(
+        &output.sys,
+        output.gfx.len(),
+        common::fragment_drawable(&output),
+    )
+    .unwrap();
+    for geometry in dr.lods.iter().flat_map(|l| &l.models[0].geometries) {
+        let vertices = geometry.decode_vertices(&output.gfx).unwrap();
+        assert_eq!(vertices.blend_weights, vec![[255, 0, 0, 0]; 3]);
+        assert_eq!(vertices.blend_indices, vec![[1, 0, 0, 0]; 3]);
+    }
+
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success());
     assert!(
-        stderr.contains("the template's geometry uses more than one bone (1, 3)"),
+        stderr.contains("the template's geometry uses more than one bone (0, 1)"),
         "{stderr}"
     );
     assert!(!exists);
