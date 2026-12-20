@@ -193,7 +193,7 @@ Paths are relative to the manifest. Empty lines and lines starting with `#` are 
 
 - **LODs.** The source's high, medium, low and very low LODs fill the template's LOD lists at the same levels. Template LODs that the source does not fill are emptied. The template's LOD switch distances stay.
 - **Geometry.** Vertex positions are copied unchanged. Each new geometry gets the vertex streams of the template geometry on the same shader. The drawable's bounds and texture streaming table are recomputed from the new geometry.
-- **Skinning.** Skinned template geometry, such as that of a stock phone fragment, must give every vertex one bone number with full weight, the same for all. Every new vertex is then bound to that bone number. Unskinned template geometry stays unskinned.
+- **Skinning.** Skinned template geometry on the mapped template shaders, such as that of a stock phone fragment, must give every vertex one bone number with full weight, the same for all. Every new vertex is then bound to that bone number. Geometry on template shaders that no mapping names does not reach the output, so its bones do not count. Unskinned template geometry stays unskinned.
 - **Textures.** With a YTD, each mapped template shader samples its source shader's diffuse texture. Its other texture slots get the no-texture key, so GTA 5 specular and normal maps are dropped. All bound textures go into `stream/NAME.ttpf` once. With `-`, the template keeps its own textures.
 
 The output folder is a resource: `resource.toml` (`api_version = 2`, the `stream` capability) lists `stream/<template file name>` for every row, plus `stream/NAME.ttpf` when textures are bound. The report lists the vertex and triangle counts for each LOD, with the source and template bounds side by side.
@@ -206,7 +206,7 @@ The command refuses a row before the output folder is created if any of these ap
 - a source LOD at a level where the template has no model;
 - a template LOD with more than one model;
 - a template that does not decompose fully into blocks;
-- a skinned template whose geometry uses more than one bone number, or does not give each vertex one with full weight;
+- a skinned template whose geometry on the mapped template shaders uses more than one bone number, or does not give each vertex one with full weight;
 - a missing texture;
 - a duplicate output name.
 
