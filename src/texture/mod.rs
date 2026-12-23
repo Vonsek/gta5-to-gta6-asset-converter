@@ -14,7 +14,9 @@ pub mod ttpf;
 use crate::codec::murmur3::murmur3_x64_128_lo;
 
 pub use mips::{
-    MipLevel, ParsedDds, generate_rgba8_mips, max_mip_count, parse_dds_texture, write_dds_texture,
+    LodMipValidation, MIN_REQUIRED_LOD_MIPS, MipLevel, ParsedDds, ensure_lod_mips,
+    generate_rgba8_mips, max_mip_count, parse_dds_texture, required_lod_mips, validate_lod_mips,
+    write_dds_texture,
 };
 pub use tiling::{
     DxgiFormat, MipLayout, SurfaceLayout, TileMode, choose_tile_mode, compute_surface_layout,

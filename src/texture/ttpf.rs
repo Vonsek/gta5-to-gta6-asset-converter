@@ -475,6 +475,13 @@ impl TtpfPool {
         )
     }
 
+    /// Whether texture `index` has the detail-level read data this converter writes for its size
+    /// and format. The game reads each detail level by that data, so another value can be wrong.
+    pub fn has_known_streaming_data(&self, index: usize) -> Result<bool, TextureError> {
+        let layout = self.surface_layout(index)?;
+        Ok(self.records[index].matches_streaming_layout(&layout))
+    }
+
     /// Read and decompress a virtual byte range `[virt_start .. virt_start + len]` from `RDS5` chunks.
     pub fn read_virtual_range(&self, virt_start: u64, len: usize) -> Result<Vec<u8>, TextureError> {
         let virt_end = virt_start
@@ -671,6 +678,31 @@ impl TtpfPoolBuilder {
             tile_mode: None,
             mips: parsed.mips,
         })
+    }
+
+    /// Add a DDS texture and automatically validate/generate at least 4 LOD mip levels
+    /// so custom ped face and world textures do not vanish at normal camera distance.
+    pub fn add_dds_with_lod_repair(
+        &mut self,
+        key: u64,
+        dds_bytes: &[u8],
+    ) -> Result<crate::texture::mips::LodMipValidation, TextureError> {
+        let parsed = parse_dds_texture(dds_bytes)?;
+        let (mips, validation) = crate::texture::mips::ensure_lod_mips(
+            parsed.width,
+            parsed.height,
+            parsed.format,
+            parsed.mips,
+        )?;
+        self.add_texture(TextureInput {
+            key,
+            width: parsed.width,
+            height: parsed.height,
+            format: parsed.format,
+            tile_mode: None,
+            mips,
+        })?;
+        Ok(validation)
     }
 
     /// Serialize the pool into a complete `.ttpf` (`RDS5` + `ETPF`) byte buffer.

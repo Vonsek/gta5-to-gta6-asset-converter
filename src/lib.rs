@@ -1,3 +1,4 @@
+pub mod batch;
 pub mod bounds;
 pub mod building;
 pub mod codec;
@@ -11,6 +12,7 @@ pub mod rsc;
 pub mod rsc7;
 pub mod texture;
 mod textures;
+pub mod vehicle;
 
 #[cfg(test)]
 mod tests {

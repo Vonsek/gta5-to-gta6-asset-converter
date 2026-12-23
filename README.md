@@ -11,7 +11,9 @@ cargo build --release --locked
 cargo run --release --locked -- building test_prop model.ydr surfaces.ytd ../converted
 ```
 
-For a single streamable prop, use [bundle](#offline-static-prop-resource). To restyle a stock asset, use [replace](#replace-stock-assets-from-templates). For a larger model set, use [pack](#bake-static-scenery-in-tiles). The converter checks generated formats by reading them back. Verify rendering, collision and lighting in your target runtime before distribution. It handles static models and rigid parts at rest. It does not produce working vehicle physics, animation or scripts.
+For a single streamable prop, use [bundle](#offline-static-prop-resource). To restyle a stock asset, use [replace](#replace-stock-assets-from-templates). For a larger model set, use [pack](#bake-static-scenery-in-tiles). The converter checks generated formats by reading them back. Verify rendering, collision and lighting in your target runtime before distribution. It handles static models and rigid parts at rest. It does not produce working vehicle physics or animation.
+
+It also makes [vehicles and vehicle skins](#vehicles-and-vehicle-skins) from GTA 6 files you supply.
 
 The Rust implementation comes from AmericasM. License [AGPL-3.0-or-later](LICENSE).
 
@@ -225,6 +227,45 @@ python scripts/batch.py ../plans ../converted-tiles --converter target/release/a
 ```
 
 On Windows use the executable ending in `.exe`. The output directory must be new. The runner checks counts and pairs of ZDR and ZTYP files before publishing the directory. Inputs stay read-only. Supply your own material pools for the shared keys.
+
+## Convert a folder in one run
+
+```text
+americasm-assetconv batch INPUT_DIR OUTPUT_DIR [--name PACK] [--strict-mips] [--no-verify-collision]
+```
+
+Walks `INPUT_DIR` and its subfolders and handles each file by type:
+
+- `.ydr` with a `.ytd` of the same name: converted like [building](#offline-static-building-experiment) into `OUTPUT_DIR/NAME/`. A pair that cannot be converted becomes a warning and the run goes on.
+- `.dds`: packed into `OUTPUT_DIR/PACK.ttpf`. A texture with fewer than four mip levels gets the missing ones, because the game drops textures without them at normal camera distance. `--strict-mips` stops the run instead.
+- `.yft`, `.ymap`, `.ytyp` and `.ybn`: read and checked, not converted. Use [pack](#bake-static-scenery-in-tiles) and [bounds](#static-collision) for those.
+
+`batch_report.json` in the output folder holds the counts and the warnings.
+
+## Check textures in lower detail levels
+
+```text
+americasm-assetconv lod-check MODEL.zdr|MODEL.zft [TEXTURES.ttpf ...]
+```
+
+Finds the usual reasons why a custom model loses parts at a distance: a lower detail level that uses a shader that does not exist, an empty texture slot, or a texture that is in none of the given pools. The command fails when it finds an error.
+
+## Vehicles and vehicle skins
+
+These commands start from GTA 6 files you supply. They do not convert a GTA 5 `.yft` into a drivable vehicle. The formats are tested offline; try the result on a test server before you share it.
+
+```text
+americasm-assetconv vehicle textures MODEL.zft [TEXTURES.ttpf ...]
+americasm-assetconv vehicle pictures MODEL.zft NEW_DIRECTORY TEXTURES.ttpf ...
+americasm-assetconv vehicle skin NAME DDS_DIRECTORY NEW_RESOURCE_DIRECTORY
+americasm-assetconv vehicle add NAME MODEL.zft MODEL.ztyp NEW_RESOURCE_DIRECTORY [--textures DDS_DIRECTORY] [--label TEXT] [--seats N] [--class TEXT] [--job JOB | --price N]
+```
+
+1. `textures` lists the texture keys a model uses.
+2. `pictures` saves those textures as `.dds`, named by key. Change the ones you want. Keep the format, the mipmaps and the key first in the file name, such as `0123456789abcdef_hood.dds`.
+3. `skin` makes a resource that shows your pictures on every vehicle that uses those textures, up to 128 per resource. `add` makes a new vehicle under its own name from an existing one, with textures only that vehicle has.
+
+Keep the vehicle's `_mid.zft` and `_hi.zft` next to its `.zft`: they are what players see up close. Handling, sounds and seats stay those of the original.
 
 ## Verification
 
