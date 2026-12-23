@@ -13,7 +13,7 @@ cargo run --release --locked -- building test_prop model.ydr surfaces.ytd ../con
 
 For a single streamable prop, use [bundle](#offline-static-prop-resource). To restyle a stock asset, use [replace](#replace-stock-assets-from-templates). For a larger model set, use [pack](#bake-static-scenery-in-tiles). The converter checks generated formats by reading them back. Verify rendering, collision and lighting in your target runtime before distribution. It handles static models and rigid parts at rest. It does not produce working vehicle physics or animation.
 
-It also makes [vehicles and vehicle skins](#vehicles-and-vehicle-skins) from GTA 6 files you supply.
+It also makes [vehicles and vehicle skins](#vehicles-and-vehicle-skins) from GTA 6 files you supply, and [converts FiveM resources](#convert-fivem-resources) for AmericasM.
 
 The Rust implementation comes from AmericasM. License [AGPL-3.0-or-later](LICENSE).
 
@@ -266,6 +266,22 @@ americasm-assetconv vehicle add NAME MODEL.zft MODEL.ztyp NEW_RESOURCE_DIRECTORY
 3. `skin` makes a resource that shows your pictures on every vehicle that uses those textures, up to 128 per resource. `add` makes a new vehicle under its own name from an existing one, with textures only that vehicle has.
 
 Keep the vehicle's `_mid.zft` and `_hi.zft` next to its `.zft`: they are what players see up close. Handling, sounds and seats stay those of the original.
+
+## Convert FiveM resources
+
+```text
+americasm-assetconv fivem import PATH [--force] [--dry-run]
+americasm-assetconv fivem migrate PATH [--interactive] [--force] [--dry-run] [--keep-lua]
+```
+
+`PATH` is one resource or a folder of resources, including `[category]` folders.
+
+- `import` reads `fxmanifest.lua` or `__resource.lua`, without running it, and writes `resource.toml` for AmericasM. Known dependencies such as `ox_lib`, `oxmysql`, `es_extended` and `qb-core` become their AmericasM counterparts. Lua and JSON files that are not UTF-8 are saved as UTF-8. A `resource.toml` written by hand is never replaced; `--force` regenerates one that was generated.
+- `migrate` does the same conversion and also renames common Lua calls in place, such as `Citizen.Wait(` to `Wait(`. Comments and strings are left alone. `--keep-lua` skips the renaming, and `--interactive` asks before each resource. Here `--force` replaces any existing `resource.toml`.
+
+Both change the folder you point them at. Work on a copy, and start with `--dry-run`. The notes in the output say what needs work by hand. Models in the resource's `stream` folder are not converted by these commands. The code is in [`fivem`](fivem), with a small [example resource](fivem/example).
+
+The adapters that the converted scripts use, such as `americasm-compat-fivem`, come with the AmericasM server. Importing a whole server folder with its `server.cfg` and database is a command of the AmericasM server package.
 
 ## Verification
 

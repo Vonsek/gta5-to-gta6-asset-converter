@@ -193,9 +193,14 @@ fn main() -> Result<()> {
         println!("{report}");
         return Ok(());
     }
+    if args.first().is_some_and(|a| a.as_os_str() == "fivem") {
+        let report = americasm_fivem::command(&args[1..]).map_err(Error::other)?;
+        println!("{report}");
+        return Ok(());
+    }
     if args.len() < 3 || args[0].as_os_str() != "inventory" {
         return Err(Error::other(
-            "usage: americasm-assetconv batch INPUT_DIR OUTPUT_DIR [--name PACK] [--strict-mips] [--verify-collision|--no-verify-collision]\n       americasm-assetconv repack-scene NAME SCENE.tsv NEW_DIRECTORY|--check [--max-bytes N]\n       americasm-assetconv repack-pools NAME SELECTION.tsv NEW_DIRECTORY|--check [--max-bytes N]\n       americasm-assetconv bounds MANIFEST.tsv NEW_DIRECTORY [--group]\n       americasm-assetconv pack NAME MANIFEST.tsv NEW_DIRECTORY [--repair-uv] [--stream-materials | --shared-materials KEYS.tsv] [--merge-static] [--distant-textures] [--lights LIGHTS.tsv]\n       americasm-assetconv inventory INPUT OUTPUT [NAME_LIST ...]\n       americasm-assetconv building NAME INPUT.ydr INPUT.ytd NEW_DIRECTORY [PARENT.ytd ...]\n       americasm-assetconv bundle NAME INPUT.ydr INPUT.ytd NEW_RESOURCE_DIRECTORY [COLLISION.ybn]\n       americasm-assetconv lod-check MODEL.zdr|MODEL.zft [TEXTURES.ttpf ...]\n       americasm-assetconv vehicle textures|pictures|add|skin ...\n       americasm-assetconv replace NAME MANIFEST.tsv NEW_RESOURCE_DIRECTORY",
+            "usage: americasm-assetconv batch INPUT_DIR OUTPUT_DIR [--name PACK] [--strict-mips] [--verify-collision|--no-verify-collision]\n       americasm-assetconv repack-scene NAME SCENE.tsv NEW_DIRECTORY|--check [--max-bytes N]\n       americasm-assetconv repack-pools NAME SELECTION.tsv NEW_DIRECTORY|--check [--max-bytes N]\n       americasm-assetconv bounds MANIFEST.tsv NEW_DIRECTORY [--group]\n       americasm-assetconv pack NAME MANIFEST.tsv NEW_DIRECTORY [--repair-uv] [--stream-materials | --shared-materials KEYS.tsv] [--merge-static] [--distant-textures] [--lights LIGHTS.tsv]\n       americasm-assetconv inventory INPUT OUTPUT [NAME_LIST ...]\n       americasm-assetconv building NAME INPUT.ydr INPUT.ytd NEW_DIRECTORY [PARENT.ytd ...]\n       americasm-assetconv bundle NAME INPUT.ydr INPUT.ytd NEW_RESOURCE_DIRECTORY [COLLISION.ybn]\n       americasm-assetconv lod-check MODEL.zdr|MODEL.zft [TEXTURES.ttpf ...]\n       americasm-assetconv vehicle textures|pictures|add|skin ...\n       americasm-assetconv replace NAME MANIFEST.tsv NEW_RESOURCE_DIRECTORY\n       americasm-assetconv fivem import|migrate PATH ...",
         ));
     }
     americasm_assetconv::inventory::inventory(&args[1], &args[2], &args[3..])
