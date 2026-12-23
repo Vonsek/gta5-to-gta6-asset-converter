@@ -6,7 +6,9 @@ pub mod mapdata;
 pub mod material;
 mod odrp;
 pub mod skeleton;
+pub mod splice;
 mod streaming;
+pub mod template;
 pub(crate) use streaming::{TextureDemand, distant_area};
 pub mod ztyp;
 

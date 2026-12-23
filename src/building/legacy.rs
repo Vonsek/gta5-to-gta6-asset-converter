@@ -253,6 +253,8 @@ fn pointers<'a>(
 }
 
 pub struct StaticMaterial {
+    /// Hash of the source shader's name, such as `spec` or `emissive`.
+    pub name_hash: u32,
     pub diffuse: String,
     pub auxiliary: Vec<(u32, String)>,
 }
@@ -296,13 +298,40 @@ pub(super) fn fragment_with_policy(
     read_primary(drawable, root, Some(&pose), uv_policy)
 }
 
-fn read_primary(
+/// The four LOD lists of a standalone YDR by level, high detail first. A level the source
+/// lacks is an empty list.
+pub struct SourceLods {
+    pub materials: Vec<StaticMaterial>,
+    pub lods: Vec<Vec<DrawableMeshInput>>,
+}
+
+pub fn read_lods(drawable: &Resource) -> Result<SourceLods> {
+    let root = drawable.segment(ROOT, 112)?;
+    let (slots, materials) = read_shaders(drawable, root)?;
+    let mut lods = Vec::new();
+    for field in [80, 88, 96, 104] {
+        lods.push(if pointer(root, field)? == 0 {
+            Vec::new()
+        } else {
+            read_lod(
+                drawable,
+                root,
+                field,
+                &slots,
+                None,
+                UvPolicy::Strict,
+                &mut 0,
+            )?
+        });
+    }
+    Ok(SourceLods { materials, lods })
+}
+
+/// Each source shader's material slot (`None` for a separate foliage proxy) and the materials.
+fn read_shaders(
     drawable: &Resource,
     root: &[u8],
-    pose: Option<&Pose>,
-    uv_policy: UvPolicy,
-) -> Result<StaticDrawable> {
-    let mut repaired_uvs = 0;
+) -> Result<(Vec<Option<u16>>, Vec<StaticMaterial>)> {
     let group = drawable.segment(pointer(root, 16)?, 32)?;
     let mut slots = Vec::new();
     let mut materials = Vec::new();
@@ -342,14 +371,52 @@ fn read_primary(
             u16::try_from(materials.len()).map_err(|_| "too many shaders")?,
         ));
         materials.push(StaticMaterial {
+            name_hash: word(sh, 8)?,
             diffuse: diffuse.ok_or("no diffuse sampler")?,
             auxiliary,
         });
     }
+    Ok((slots, materials))
+}
+
+fn read_primary(
+    drawable: &Resource,
+    root: &[u8],
+    pose: Option<&Pose>,
+    uv_policy: UvPolicy,
+) -> Result<StaticDrawable> {
+    let mut repaired_uvs = 0;
+    let (slots, materials) = read_shaders(drawable, root)?;
+    let meshes = read_lod(
+        drawable,
+        root,
+        80,
+        &slots,
+        pose,
+        uv_policy,
+        &mut repaired_uvs,
+    )?;
+    Ok(StaticDrawable {
+        materials,
+        meshes,
+        repaired_uvs,
+    })
+}
+
+/// The meshes of the LOD list at `field` of the drawable `root`.
+fn read_lod(
+    drawable: &Resource,
+    root: &[u8],
+    field: usize,
+    slots: &[Option<u16>],
+    pose: Option<&Pose>,
+    uv_policy: UvPolicy,
+    repaired_uvs: &mut usize,
+) -> Result<Vec<DrawableMeshInput>> {
     let mut meshes = Vec::new();
     let mut vertices_left = 1_000_000usize;
     let mut triangles_left = 1_000_000usize;
-    let lod = drawable.segment(pointer(root, 80)?, 16)?;
+    let lod = drawable.segment(pointer(root, field)?, 16)?;
     let mut visible_foliage = false;
     let mut separate_proxy = false;
     for model in pointers(drawable, lod, 0)? {
@@ -384,7 +451,7 @@ fn read_primary(
                 pointer(geo, 0)?,
                 slot,
                 uv_policy,
-                &mut repaired_uvs,
+                repaired_uvs,
                 binding,
             )?;
             triangles_left = triangles_left
@@ -405,11 +472,7 @@ fn read_primary(
     if slots.contains(&None) && !(separate_proxy && visible_foliage) {
         return Err("unpaired foliage proxy".into());
     }
-    Ok(StaticDrawable {
-        materials,
-        meshes,
-        repaired_uvs,
-    })
+    Ok(meshes)
 }
 
 pub fn import(

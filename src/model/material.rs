@@ -12,8 +12,9 @@ pub const SHADER_EFFECT_VEHICLE_BODY: u32 = 0x4AA3_8282;
 pub const SHADER_EFFECT_PROP_STANDARD: u32 = 0xB5D4_7C70;
 /// Diffuse texture parameter hash for `SHADER_EFFECT_PROP_STANDARD` (`0xB5D47C70`).
 pub const PARAM_HASH_PROP_DIFFUSE: u32 = 0xC8E8_C282;
-/// Always-resident stock texture key from `anm_car_wash.#dr` used when a standalone prop has no custom `.ttpf`.
-pub const FALLBACK_PROP_TEXTURE_KEY: u64 = 0x5D7A_3A87_CC19_967D;
+/// The texture key a material slot holds when it samples no texture (`docs/FORMAT.txt`, Models).
+/// A standalone prop without a custom `.ttpf` binds its diffuse slot to it.
+pub const NO_TEXTURE_KEY: u64 = 0x5D7A_3A87_CC19_967D;
 /// Known parameter name hashes for texture slots (spec §5).
 pub const PARAM_HASH_BUMP_NORMAL: u32 = 0x1E77_BF4C;
 pub const PARAM_HASH_SPECULAR: u32 = 0xC6F4_6E79;
