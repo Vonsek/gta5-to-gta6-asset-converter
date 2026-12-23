@@ -17,12 +17,12 @@ fn sys_ptr(offset: usize) -> u64 {
 /// `drawable`, a drawable at system offset 0 such as the writer makes, as the drawable of a
 /// minimal fragment: a root whose +0x18 points to it, the drawable after its geometry as in
 /// stock fragments, and a skeleton of `bones` bones at the
-/// drawable's +0x18. Geometry `i` of each model is skinned with `skin(i)`, its blend weights
-/// and blend indices on every vertex; each model and geometry names the skeleton's bone count.
+/// drawable's +0x18. Vertex `v` of geometry `i` of each model is skinned with `skin(i, v)`, its
+/// blend weights and blend indices; each model and geometry names the skeleton's bone count.
 pub fn skinned_fragment(
     drawable: Rsc8Container,
     bones: u16,
-    skin: impl Fn(usize) -> ([u8; 4], [u8; 4]),
+    skin: impl Fn(usize, usize) -> ([u8; 4], [u8; 4]),
 ) -> Rsc8Container {
     let dr = Drawable::parse(&drawable.sys, drawable.gfx.len(), 0).unwrap();
     let (mut sys, mut gfx) = (drawable.sys, drawable.gfx);
@@ -31,9 +31,7 @@ pub fn skinned_fragment(
         for (i, geometry) in model.geometries.iter().enumerate() {
             let mut vertices = geometry.decode_vertices(&gfx).unwrap();
             let n = vertices.positions.len();
-            let (weights, indices) = skin(i);
-            vertices.blend_weights = vec![weights; n];
-            vertices.blend_indices = vec![indices; n];
+            (vertices.blend_weights, vertices.blend_indices) = (0..n).map(|v| skin(i, v)).unzip();
             let (vb, layout) = encode_soa_vertices(&vertices);
             sys[geometry.layout_offset..][..320].copy_from_slice(&layout.to_bytes());
             let at = gfx.len();

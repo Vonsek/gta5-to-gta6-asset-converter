@@ -5,8 +5,9 @@
 //! does not fill are emptied, and the LOD switch distances stay. Each new model copies its
 //! template model's header, and each new geometry repeats its bone count. Each new geometry
 //! carries the vertex streams of a template geometry on its shader, so the template's shaders
-//! read what they expect. When the template's geometry is skinned, every vertex of it must
-//! follow one bone with full weight, and every new vertex follows that bone. Blocks no longer
+//! read what they expect. When the template's geometry on the mapped shaders is skinned, every
+//! vertex of it must follow one bone with full weight, and every new vertex follows that bone;
+//! geometry on other shaders does not reach the output, whichever bones it uses. Blocks no longer
 //! reachable are dropped; kept blocks are copied in runs that keep their offsets modulo 16, so
 //! tagged pointers and data shared between neighbouring blocks survive the relink.
 
@@ -144,7 +145,8 @@ const WEIGHTS: u8 = 0x1C;
 const BONES: u8 = 0x1E;
 
 /// The one bone every vertex of the template's skinned `geometries` follows with full weight,
-/// or `None` when no geometry is skinned.
+/// or `None` when no geometry is skinned. Only geometry on mapped template shaders is given:
+/// the rest lends no streams, so its bones do not matter.
 fn template_bone(geometries: &[&GeometryRecord], gfx: &[u8]) -> Result<Option<u8>, ModelError> {
     let mut bones = BTreeSet::new();
     for geometry in geometries {
@@ -294,13 +296,12 @@ impl<'a> Plan<'a> {
             .flat_map(|m| &m.geometries)
             .collect();
         let gfx = &template.container.gfx;
-        let bone = template_bone(&geometries, gfx)?;
         let shaders = template
             .drawable
             .shader_group
             .as_ref()
             .map_or(0, |g| g.shaders.len());
-        let mut streams = BTreeMap::new();
+        let mut mapped = BTreeSet::new();
         for mesh in lods.iter().flatten() {
             let index = mesh.shader_index;
             if usize::from(index) >= shaders {
@@ -308,11 +309,19 @@ impl<'a> Plan<'a> {
                     "template shader {index} does not exist (the template has {shaders})"
                 )));
             }
-            if streams.contains_key(&index) {
-                continue;
-            }
+            mapped.insert(index);
+        }
+        // Only geometry on mapped shaders lends its streams; the rest does not reach the output.
+        let lending: Vec<&GeometryRecord> = geometries
+            .iter()
+            .copied()
+            .filter(|g| mapped.contains(&g.shader_index))
+            .collect();
+        let bone = template_bone(&lending, gfx)?;
+        let mut streams = BTreeMap::new();
+        for index in mapped {
             // The template's shaders read the streams of their own geometry.
-            let geometry = geometries
+            let geometry = lending
                 .iter()
                 .find(|g| g.shader_index == index)
                 .ok_or_else(|| {
