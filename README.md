@@ -210,7 +210,8 @@ The command refuses a row before the output folder is created if any of these ap
 - a template that does not decompose fully into blocks;
 - a skinned template whose geometry on the mapped template shaders uses more than one bone number, or does not give each vertex one with full weight;
 - a missing texture;
-- a duplicate output name.
+- a duplicate output name;
+- a template named after a Windows device, such as `con.zdr`.
 
 After writing, the command reads every file back and verifies it again. Any failure removes the folder. Out of scope: multi-bone or nonrigid skinning, fragments written from scratch, GTA 6 material maps made from GTA 5 specular or normal maps, collision (the stock physics stays) and changes to archetypes.
 
