@@ -191,6 +191,8 @@ prop_am_smartphone_01a.zft	bnana_phone_yellow.ydr	bnana_phone_yellow.ytd	spec=0,
 le_screen_b_smartphone_01a.zdr	bnana_glow.ydr	-	emissive=2
 ```
 
+Read a manifest from someone else before you run it. Its paths may be absolute or contain `..`, so they can point at any file your account can read, and the contents may end up in the output.
+
 Paths are relative to the manifest. Empty lines and lines starting with `#` are ignored. The shader mapping assigns each source shader, by name, to a template shader index.
 
 - **LODs.** The source's high, medium, low and very low LODs fill the template's LOD lists at the same levels. Template LODs that the source does not fill are emptied. The template's LOD switch distances stay.
