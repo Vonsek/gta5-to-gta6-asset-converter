@@ -148,7 +148,7 @@ impl Drawable {
             let Some(lod_off) = decode_opt_sys_ptr(lod_ptr, sys.len(), "Drawable.lod")? else {
                 continue;
             };
-            if lod_off + 12 > sys.len() {
+            if lod_off + 16 > sys.len() {
                 return Err(ModelError::Truncated("LOD record"));
             }
             let model_arr_off =

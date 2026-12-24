@@ -11,7 +11,9 @@ cargo build --release --locked
 cargo run --release --locked -- building test_prop model.ydr surfaces.ytd ../converted
 ```
 
-For a single streamable prop, use [bundle](#offline-static-prop-resource). To restyle a stock asset, use [replace](#replace-stock-assets-from-templates). For a larger model set, use [pack](#bake-static-scenery-in-tiles). The converter checks generated formats by reading them back. Verify rendering, collision and lighting in your target runtime before distribution. It handles static models and rigid parts at rest. It does not produce working vehicle physics, animation or scripts.
+For a single streamable prop, use [bundle](#offline-static-prop-resource). To restyle a stock asset, use [replace](#replace-stock-assets-from-templates). For a larger model set, use [pack](#bake-static-scenery-in-tiles). The converter checks generated formats by reading them back. Verify rendering, collision and lighting in your target runtime before distribution. It handles static models and rigid parts at rest. It does not produce working vehicle physics or animation.
+
+It also makes [vehicles and vehicle skins](#vehicles-and-vehicle-skins) from GTA 6 files you supply, and [converts FiveM resources](#convert-fivem-resources) for AmericasM.
 
 The Rust implementation comes from AmericasM. License [AGPL-3.0-or-later](LICENSE).
 
@@ -189,6 +191,8 @@ prop_am_smartphone_01a.zft	bnana_phone_yellow.ydr	bnana_phone_yellow.ytd	spec=0,
 le_screen_b_smartphone_01a.zdr	bnana_glow.ydr	-	emissive=2
 ```
 
+Read a manifest from someone else before you run it. Its paths may be absolute or contain `..`, so they can point at any file your account can read, and the contents may end up in the output.
+
 Paths are relative to the manifest. Empty lines and lines starting with `#` are ignored. The shader mapping assigns each source shader, by name, to a template shader index.
 
 - **LODs.** The source's high, medium, low and very low LODs fill the template's LOD lists at the same levels. Template LODs that the source does not fill are emptied. The template's LOD switch distances stay.
@@ -208,7 +212,8 @@ The command refuses a row before the output folder is created if any of these ap
 - a template that does not decompose fully into blocks;
 - a skinned template whose geometry on the mapped template shaders uses more than one bone number, or does not give each vertex one with full weight;
 - a missing texture;
-- a duplicate output name.
+- a duplicate output name;
+- a template named after a Windows device, such as `con.zdr`.
 
 After writing, the command reads every file back and verifies it again. Any failure removes the folder. Out of scope: multi-bone or nonrigid skinning, fragments written from scratch, GTA 6 material maps made from GTA 5 specular or normal maps, collision (the stock physics stays) and changes to archetypes.
 
@@ -225,6 +230,61 @@ python scripts/batch.py ../plans ../converted-tiles --converter target/release/a
 ```
 
 On Windows use the executable ending in `.exe`. The output directory must be new. The runner checks counts and pairs of ZDR and ZTYP files before publishing the directory. Inputs stay read-only. Supply your own material pools for the shared keys.
+
+## Convert a folder in one run
+
+```text
+americasm-assetconv batch INPUT_DIR OUTPUT_DIR [--name PACK] [--strict-mips] [--no-verify-collision]
+```
+
+Walks `INPUT_DIR` and its subfolders and handles each file by type:
+
+- `.ydr` with a `.ytd` of the same name: converted like [building](#offline-static-building-experiment) into `OUTPUT_DIR/NAME/`. A pair that cannot be converted becomes a warning and the run goes on.
+- `.dds`: packed into `OUTPUT_DIR/PACK.ttpf`. A texture with fewer than four mip levels gets the missing ones, because the game drops textures without them at normal camera distance. `--strict-mips` stops the run instead.
+- `.yft`, `.ymap`, `.ytyp` and `.ybn`: read and checked, not converted. Use [pack](#bake-static-scenery-in-tiles) and [bounds](#static-collision) for those.
+
+`batch_report.json` in the output folder holds the counts and the warnings.
+
+## Check textures in lower detail levels
+
+```text
+americasm-assetconv lod-check MODEL.zdr|MODEL.zft [TEXTURES.ttpf ...]
+```
+
+Finds the usual reasons why a custom model loses parts at a distance: a lower detail level that uses a shader that does not exist, an empty texture slot, or a texture that is in none of the given pools. The command fails when it finds an error.
+
+## Vehicles and vehicle skins
+
+These commands start from GTA 6 files you supply. They do not convert a GTA 5 `.yft` into a drivable vehicle. The formats are tested offline; try the result on a test server before you share it.
+
+```text
+americasm-assetconv vehicle textures MODEL.zft [TEXTURES.ttpf ...]
+americasm-assetconv vehicle pictures MODEL.zft NEW_DIRECTORY TEXTURES.ttpf ...
+americasm-assetconv vehicle skin NAME DDS_DIRECTORY NEW_RESOURCE_DIRECTORY
+americasm-assetconv vehicle add NAME MODEL.zft MODEL.ztyp NEW_RESOURCE_DIRECTORY [--textures DDS_DIRECTORY] [--label TEXT] [--seats N] [--class TEXT] [--job JOB | --price N]
+```
+
+1. `textures` lists the texture keys a model uses.
+2. `pictures` saves those textures as `.dds`, named by key. Change the ones you want. Keep the format, the mipmaps and the key first in the file name, such as `0123456789abcdef_hood.dds`.
+3. `skin` makes a resource that shows your pictures on every vehicle that uses those textures, up to 128 per resource. `add` makes a new vehicle under its own name from an existing one, with textures only that vehicle has.
+
+Keep the vehicle's `_mid.zft` and `_hi.zft` next to its `.zft`: they are what players see up close. Handling, sounds and seats stay those of the original.
+
+## Convert FiveM resources
+
+```text
+americasm-assetconv fivem import PATH [--force] [--dry-run]
+americasm-assetconv fivem migrate PATH [--interactive] [--force] [--dry-run] [--keep-lua]
+```
+
+`PATH` is one resource or a folder of resources, including `[category]` folders.
+
+- `import` reads `fxmanifest.lua` or `__resource.lua`, without running it, and writes `resource.toml` for AmericasM. Known dependencies such as `ox_lib`, `oxmysql`, `es_extended` and `qb-core` become their AmericasM counterparts. Lua and JSON files that are not UTF-8 are saved as UTF-8. A `resource.toml` written by hand is never replaced; `--force` regenerates one that was generated.
+- `migrate` does the same conversion and also renames common Lua calls in place, such as `Citizen.Wait(` to `Wait(`. Comments and strings are left alone. `--keep-lua` skips the renaming, and `--interactive` asks before each resource. Here `--force` replaces any existing `resource.toml`.
+
+Both change the folder you point them at. Work on a copy, and start with `--dry-run`. The notes in the output say what needs work by hand. Models in the resource's `stream` folder are not converted by these commands. The code is in [`fivem`](fivem), with a small [example resource](fivem/example).
+
+The adapters that the converted scripts use, such as `americasm-compat-fivem`, come with the AmericasM server. Importing a whole server folder with its `server.cfg` and database is a command of the AmericasM server package.
 
 ## Verification
 

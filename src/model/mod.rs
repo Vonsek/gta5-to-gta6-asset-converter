@@ -2,6 +2,7 @@
 
 pub mod drawable;
 pub mod geometry;
+pub mod lod_check;
 pub mod mapdata;
 pub mod material;
 mod odrp;

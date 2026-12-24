@@ -1935,6 +1935,8 @@ fn replace_refuses_bad_rows_before_any_output() {
             "4 tab-separated columns",
         ),
         (row("glow.ydr", "spec=0,emissive=2"), ".zdr or .zft"),
+        (row("con.zdr", "spec=0,emissive=2"), "Windows device name"),
+        (row("lpt1.zft", "spec=0,emissive=2"), "Windows device name"),
         (row("glow.zdr", "spec=0,spec=2"), "mapped twice"),
         (row("glow.zdr", "spec=x"), "invalid template shader index"),
         ("# nothing\n".to_owned(), "names no assets"),

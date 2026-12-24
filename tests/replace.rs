@@ -274,6 +274,27 @@ fn refuses_what_the_template_cannot_hold() {
     assert!(refusal(&two_models, &[vec![quad(0., 0)]]).contains("more than one model"));
 }
 
+/// Splicing copies all 16 bytes of a LOD record, so a record cut short must not be read.
+#[test]
+fn refuses_a_lod_record_cut_short_by_the_end_of_the_segment() {
+    use americasm_assetconv::rsc::write_u64;
+    let container = drawable_template();
+    let lod = sys_at(americasm_assetconv::rsc::read_u64(&container.sys, 0x50));
+    let record = container.sys[lod..lod + 16].to_vec();
+    for kept in [12, 15, 16] {
+        let mut sys = container.sys.clone();
+        write_u64(&mut sys, 0x50, sys_ptr(container.sys.len()));
+        sys.extend(&record[..kept]);
+        let parsed = Drawable::parse(&sys, container.gfx.len(), 0);
+        if kept == 16 {
+            parsed.unwrap();
+        } else {
+            let error = parsed.unwrap_err().to_string();
+            assert!(error.contains("LOD record"), "{kept}: {error}");
+        }
+    }
+}
+
 fn sys_ptr(offset: usize) -> u64 {
     0x5000_0000 + offset as u64
 }

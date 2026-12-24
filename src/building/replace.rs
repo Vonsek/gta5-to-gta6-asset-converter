@@ -107,6 +107,10 @@ fn parse_row(line: usize, text: &str, base: &Path) -> Result<Row> {
     if !valid_name(stem) {
         return Err(format!("template name {stem} is not a lowercase asset name").into());
     }
+    // The output keeps the name, and Windows reads con.zdr as the device con.
+    if reserved(stem) {
+        return Err(format!("template name {stem} is a Windows device name").into());
+    }
     Ok(Row {
         line,
         template: base.join(template),

@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Example panel</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="panel" class="panel hidden">
+    <h1>Points</h1>
+    <p id="points">0</p>
+    <p class="hint">Type /point in chat to add one.</p>
+    <button id="close" type="button">Close</button>
+  </div>
+  <!-- Routes fetch() calls to this resource's callbacks to RegisterNUICallback. Load it first. -->
+  <script src="https://americasm-nui.local/americasm-compat-fivem/nui/fivem-nui.js"></script>
+  <script src="script.js"></script>
+</body>
+</html>

@@ -11,6 +11,7 @@ mod resource_folder;
 mod shared;
 pub use bundle::bundle;
 pub use replace::replace;
+pub(crate) use resource_folder::reserved;
 
 use crate::bounds::{self, BoundInfo};
 use crate::codec::murmur3::rage9_asset_key;

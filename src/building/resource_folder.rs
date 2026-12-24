@@ -4,7 +4,7 @@ use super::Result;
 use std::{collections::BTreeSet, fs, path::Path};
 
 /// Windows device names cannot be folder names, so the server refuses them as resource names.
-pub(super) fn reserved(name: &str) -> bool {
+pub(crate) fn reserved(name: &str) -> bool {
     matches!(name, "con" | "prn" | "aux" | "nul")
         || ["com", "lpt"].iter().any(|p| {
             name.strip_prefix(p)
