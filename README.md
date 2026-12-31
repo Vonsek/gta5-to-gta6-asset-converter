@@ -17,7 +17,7 @@ The last page lists what was left out and why. `report.txt` in the finished fold
 
 - Windows 11. On Windows 10, unpack `.rar` and `.7z` files yourself first.
 - Your own copy of GTA 6 on the same computer. Cars and clothes are built on the game's own files, and those are not included.
-- An AmericasM server, 6.4 or later. Maps need 6.5, with `map_objects` and `custom_object_models` turned on in the server's settings.
+- An AmericasM server, 6.5 or later, and players with 6.5 or later: the finished models are locked and older versions cannot open them. For maps, turn on `map_objects` and `custom_object_models` in the server's settings.
 
 ## Good to know
 
