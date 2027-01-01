@@ -1,6 +1,6 @@
 # Terms
 
-Copyright (c) 2026 Vonsek and Fynnix.
+Copyright (c) 2026 Vonsek and FynnIx.
 
 These terms are for the converter from version 4.1.0. Version 4.0.0 was published under the GNU AGPL 3.0 or later. Those who got it under that license keep their rights.
 

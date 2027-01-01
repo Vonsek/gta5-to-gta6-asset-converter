@@ -36,4 +36,4 @@ This page has the program, the guide and the news. The source code is not public
 
 ## Credits
 
-Made by Vonsek, with code by Fynnix. The licenses of the libraries inside are in [THIRD-PARTY.md](THIRD-PARTY.md). The typefaces Archivo and Overpass Mono are under the SIL Open Font License, which is in the download.
+Made by Vonsek, with code by FynnIx. The licenses of the libraries inside are in [THIRD-PARTY.md](THIRD-PARTY.md). The typefaces Archivo and Overpass Mono are under the SIL Open Font License, which is in the download.
